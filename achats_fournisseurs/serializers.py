@@ -1,6 +1,6 @@
 # apps/achats_fournisseurs/serializers.py
 # ============================================================
-# SERIALIZERS COMPLET OPTIMISÉ - VERSION CORRIGÉE
+# SERIALIZERS COMPLET OPTIMISÉ - VERSION CORRIGÉE + VARIANTES
 # ============================================================
 
 from rest_framework import serializers
@@ -14,7 +14,9 @@ from .models import (
     PurchaseOrderLine, Receipt, ReceiptLine, PurchaseReturn,
     PurchaseReturnLine, SupplierInvoice, FournisseurPaiement
 )
-from produits_stocks.models import Product, Lot, Stock, StockMovement
+from produits_stocks.models import (
+    Product, ProductVariant, Lot, Stock, StockMovement
+)
 
 
 # ============================================================
@@ -114,6 +116,35 @@ def valider_solde_destination(caisse_id, compte_id, montant, champ_name='amount'
                     f"({compte.banque}). "
                     f"Solde disponible : {compte.solde_actuel:,.0f} FCFA, "
                     f"montant à payer : {montant:,.0f} FCFA."
+                )
+            })
+
+
+# ✅ NOUVEAU : cohérence variant ↔ product côté serializer
+def validate_variant_consistency_serializer(product, variant, field_name='variant'):
+    """
+    Vérifie la cohérence entre un produit et une variante pour les serializers.
+    Lève serializers.ValidationError en cas d'incohérence.
+    """
+    if variant is not None:
+        if product is None:
+            raise serializers.ValidationError({
+                field_name: "Impossible de définir une variante sans produit."
+            })
+        if variant.product_id != product.id:
+            raise serializers.ValidationError({
+                field_name: "La variante ne correspond pas au produit."
+            })
+        if not product.has_variants:
+            raise serializers.ValidationError({
+                field_name: f"Le produit '{product.name}' n'a pas de variantes."
+            })
+    else:
+        if product is not None and product.has_variants:
+            raise serializers.ValidationError({
+                field_name: (
+                    f"Le produit '{product.name}' a des variantes : "
+                    "une variante est obligatoire."
                 )
             })
 
@@ -239,12 +270,31 @@ class SupplierProductSerializer(serializers.ModelSerializer):
     product_unit = serializers.CharField(
         source='product.unit.symbol', read_only=True)
 
+    # ✅ NOUVEAU : variante
+    variant_sku = serializers.CharField(
+        source='variant.sku', read_only=True)
+    variant_label = serializers.CharField(
+        source='variant.label', read_only=True)
+    has_variants = serializers.BooleanField(
+        source='product.has_variants', read_only=True)
+
     class Meta:
         model = SupplierProduct
         fields = ['id', 'product', 'product_name', 'product_code', 'product_unit',
+                  'variant', 'variant_sku', 'variant_label', 'has_variants',  # ✅
                   'supplier_sku', 'purchase_price', 'lead_time', 'minimum_order',
                   'is_active', 'notes', 'last_updated']
         read_only_fields = ['id', 'last_updated']
+
+    def validate(self, data):
+        # ✅ NOUVEAU : cohérence variant ↔ product
+        product = data.get('product') or (
+            self.instance.product if self.instance else None)
+        variant = data.get('variant') if 'variant' in data else (
+            self.instance.variant if self.instance else None)
+        if product:
+            validate_variant_consistency_serializer(product, variant)
+        return data
 
 
 class SupplierListSerializer(serializers.ModelSerializer):
@@ -338,19 +388,30 @@ class PurchaseOrderLineSerializer(serializers.ModelSerializer):
     product_name = serializers.CharField(source='product.name', read_only=True)
     product_code = serializers.CharField(source='product.code', read_only=True)
     quantity_remaining = serializers.ReadOnlyField()
+    label = serializers.ReadOnlyField()
+
+    # ✅ NOUVEAU : variante
+    variant_sku = serializers.CharField(
+        source='variant.sku', read_only=True)
+    variant_label = serializers.CharField(
+        source='variant.label', read_only=True)
+    has_variants = serializers.BooleanField(
+        source='product.has_variants', read_only=True)
 
     class Meta:
         model = PurchaseOrderLine
-        fields = ['id', 'product', 'product_name', 'product_code', 'quantity',
-                  'quantity_received', 'quantity_remaining', 'unit_price',
-                  'discount', 'tax_rate', 'total', 'notes']
+        fields = ['id', 'product', 'product_name', 'product_code',
+                  'variant', 'variant_sku', 'variant_label', 'has_variants',  # ✅
+                  'label',
+                  'quantity', 'quantity_received', 'quantity_remaining',
+                  'unit_price', 'discount', 'tax_rate', 'total', 'notes']
         read_only_fields = ['id', 'quantity_received', 'total']
 
 
 class PurchaseOrderLineCreateSerializer(serializers.ModelSerializer):
     class Meta:
         model = PurchaseOrderLine
-        fields = ['product', 'quantity', 'unit_price',
+        fields = ['product', 'variant', 'quantity', 'unit_price',  # ✅ variant ajouté
                   'discount', 'tax_rate', 'notes']
 
     def validate_quantity(self, value):
@@ -364,6 +425,14 @@ class PurchaseOrderLineCreateSerializer(serializers.ModelSerializer):
             raise serializers.ValidationError(
                 "Le prix unitaire doit être supérieur à 0")
         return value
+
+    def validate(self, data):
+        # ✅ NOUVEAU : cohérence variant ↔ product
+        product = data.get('product')
+        variant = data.get('variant')
+        if product:
+            validate_variant_consistency_serializer(product, variant)
+        return data
 
 
 class PurchaseOrderListSerializer(serializers.ModelSerializer):
@@ -505,12 +574,24 @@ class PurchaseOrderCreateSerializer(serializers.ModelSerializer):
     def validate_lines(self, value):
         if not value:
             raise serializers.ValidationError("Au moins un produit est requis")
-        product_ids = [line.get('product')
-                       for line in value if line.get('product')]
-        if len(product_ids) != len(set(product_ids)):
-            raise serializers.ValidationError(
-                "Un produit ne peut apparaître qu'une seule fois dans la commande"
-            )
+
+        # ✅ MODIFIÉ : unicité (product, variant) au lieu de product seul
+        seen = set()
+        for line in value:
+            product = line.get('product')
+            variant = line.get('variant')
+            product_id = product.id if product else None
+            variant_id = variant.id if variant else None
+            key = (product_id, variant_id)
+            if key in seen:
+                label = product.name if product else '?'
+                if variant:
+                    label += f" [{variant.sku}]"
+                raise serializers.ValidationError(
+                    f"Le produit '{label}' apparaît plusieurs fois dans la commande"
+                )
+            seen.add(key)
+
         return value
 
     @transaction.atomic
@@ -568,13 +649,23 @@ class ReceiptLineSerializer(serializers.ModelSerializer):
         source='get_quality_status_display', read_only=True
     )
 
+    # ✅ NOUVEAU : variante
+    variant_sku = serializers.CharField(
+        source='variant.sku', read_only=True)
+    variant_label = serializers.CharField(
+        source='variant.label', read_only=True)
+    has_variants = serializers.BooleanField(
+        source='product.has_variants', read_only=True)
+
     class Meta:
         model = ReceiptLine
-        fields = ['id', 'product', 'product_name', 'product_code', 'po_line',
-                  'po_line_quantity', 'po_line_unit_price', 'quantity_ordered',
-                  'quantity_received', 'quantity_damaged', 'lot', 'lot_number',
-                  'expiry_date', 'manufacturing_date', 'is_quality_checked',
-                  'quality_status', 'quality_status_display', 'quality_notes', 'notes']
+        fields = ['id', 'product', 'product_name', 'product_code',
+                  'variant', 'variant_sku', 'variant_label', 'has_variants',  # ✅
+                  'po_line', 'po_line_quantity', 'po_line_unit_price',
+                  'quantity_ordered', 'quantity_received', 'quantity_damaged',
+                  'lot', 'lot_number', 'expiry_date', 'manufacturing_date',
+                  'is_quality_checked', 'quality_status', 'quality_status_display',
+                  'quality_notes', 'notes']
         read_only_fields = ['id', 'po_line', 'quantity_ordered']
 
 
@@ -706,7 +797,7 @@ class ReceiptDetailSerializer(serializers.ModelSerializer):
 
 
 # ============================================================
-# ✅ RÉCEPTION - CREATE SERIALIZER (CORRIGÉ)
+# ✅ RÉCEPTION - CREATE SERIALIZER (AVEC VARIANTES)
 # ============================================================
 
 class ReceiptCreateSerializer(serializers.ModelSerializer):
@@ -716,7 +807,6 @@ class ReceiptCreateSerializer(serializers.ModelSerializer):
         model = Receipt
         fields = ['purchase_order', 'expected_date', 'warehouse', 'delivery_note',
                   'invoice_number', 'notes', 'lines', 'auto_invoice']
-        # ⚠️ SUPPRIMÉ : 'caisse_destination_id', 'compte_destination_id'
 
     def validate(self, data):
         """Validation SANS contrôle de solde (pas de décaissement ici)."""
@@ -732,7 +822,6 @@ class ReceiptCreateSerializer(serializers.ModelSerializer):
                 {"lines": "Au moins une ligne de réception est requise"}
             )
 
-        # Récupérer les PO lines en une seule requête
         po_line_ids = [
             l['po_line'].id if hasattr(l.get('po_line'), 'id')
             else l.get('po_line')
@@ -741,14 +830,15 @@ class ReceiptCreateSerializer(serializers.ModelSerializer):
         ]
         po_lines_map = {
             po.id: po
-            for po in PurchaseOrderLine.objects.select_related('product').filter(
-                id__in=po_line_ids
-            )
+            for po in PurchaseOrderLine.objects.select_related(
+                'product', 'variant'
+            ).filter(id__in=po_line_ids)
         }
 
         for line_data in lines_data:
             po_line_raw = line_data.get('po_line')
-            po_line_id = po_line_raw.id if hasattr(po_line_raw, 'id') else po_line_raw
+            po_line_id = po_line_raw.id if hasattr(
+                po_line_raw, 'id') else po_line_raw
             quantity_received = line_data.get('quantity_received', 0)
 
             po_line = po_lines_map.get(po_line_id)
@@ -772,11 +862,13 @@ class ReceiptCreateSerializer(serializers.ModelSerializer):
             )
             quantity_remaining = po_line.quantity - total_received
             if quantity_received > quantity_remaining:
+                label = po_line.product.name
+                if po_line.variant_id:
+                    label += f" [{po_line.variant.sku}]"
                 raise serializers.ValidationError({
                     "lines": (
                         f"Quantité reçue ({quantity_received}) dépasse la quantité "
-                        f"restante ({quantity_remaining}) pour "
-                        f"{po_line.product.name}"
+                        f"restante ({quantity_remaining}) pour {label}"
                     )
                 })
 
@@ -814,10 +906,16 @@ class ReceiptCreateSerializer(serializers.ModelSerializer):
             notes = line_data.get('notes', '')
 
             product = po_line.product
+            # ✅ NOUVEAU : on récupère la variante de la ligne de commande
+            variant = po_line.variant
             lot = None
 
             if lot_number:
-                existing_lot = Lot.objects.filter(lot_number=lot_number).first()
+                # ✅ MODIFIÉ : recherche du lot en tenant compte de la variante
+                existing_lot = Lot.objects.filter(
+                    lot_number=lot_number,
+                    variant=variant,
+                ).first()
                 if existing_lot:
                     lot = existing_lot
                     if not lot.warehouse:
@@ -830,25 +928,36 @@ class ReceiptCreateSerializer(serializers.ModelSerializer):
                     lot.save()
                 else:
                     lot = Lot.objects.create(
-                        lot_number=lot_number, product=product, warehouse=warehouse,
+                        lot_number=lot_number, product=product,
+                        variant=variant,  # ✅ ESSENTIEL
+                        warehouse=warehouse,
                         initial_quantity=quantity_received,
                         current_quantity=quantity_received,
                         purchase_price=po_line.unit_price,
-                        selling_price=product.selling_price,
+                        selling_price=(
+                            variant.effective_selling_price if variant
+                            else product.selling_price),
                         created_by=user, expiry_date=expiry_date,
                         manufacturing_date=manufacturing_date, status='good'
                     )
             else:
+                # ✅ MODIFIÉ : numérotation prenant en compte la variante
+                variant_suffix = f"-{variant.sku}" if variant else ""
                 auto_lot_number = (
-                    f"LOT-{product.code}-{date.today().strftime('%Y%m%d')}-"
-                    f"{ReceiptLine.objects.filter(product=product).count() + 1}"
+                    f"LOT-{product.code}{variant_suffix}-"
+                    f"{date.today().strftime('%Y%m%d')}-"
+                    f"{ReceiptLine.objects.filter(product=product, variant=variant).count() + 1}"
                 )
                 lot = Lot.objects.create(
-                    lot_number=auto_lot_number, product=product, warehouse=warehouse,
+                    lot_number=auto_lot_number, product=product,
+                    variant=variant,  # ✅ ESSENTIEL
+                    warehouse=warehouse,
                     initial_quantity=quantity_received,
                     current_quantity=quantity_received,
                     purchase_price=po_line.unit_price,
-                    selling_price=product.selling_price,
+                    selling_price=(
+                        variant.effective_selling_price if variant
+                        else product.selling_price),
                     created_by=user, expiry_date=expiry_date,
                     manufacturing_date=manufacturing_date, status='good'
                 )
@@ -856,6 +965,7 @@ class ReceiptCreateSerializer(serializers.ModelSerializer):
 
             ReceiptLine.objects.create(
                 receipt=receipt, po_line=po_line, product=product,
+                variant=variant,  # ✅ ESSENTIEL
                 quantity_ordered=po_line.quantity,
                 quantity_received=quantity_received,
                 quantity_damaged=quantity_damaged,
@@ -864,14 +974,18 @@ class ReceiptCreateSerializer(serializers.ModelSerializer):
                 quality_status=quality_status, notes=notes
             )
 
+            # ✅ MODIFIÉ : get_or_create AVEC variant
             stock, _ = Stock.objects.get_or_create(
                 product=product, warehouse=warehouse,
+                variant=variant,  # ✅ ESSENTIEL
                 defaults={'quantity': 0, 'reserved_quantity': 0}
             )
             stock.update_quantity()
 
             StockMovement.objects.create(
-                product=product, lot=lot, to_warehouse=warehouse,
+                product=product, lot=lot,
+                variant=variant,  # ✅ ESSENTIEL
+                to_warehouse=warehouse,
                 movement_type='purchase_in', quantity=quantity_received,
                 reference_type='purchase_order', reference_id=purchase_order.id,
                 reference_number=purchase_order.po_number,
@@ -879,7 +993,8 @@ class ReceiptCreateSerializer(serializers.ModelSerializer):
                 created_by=user, notes=f"Réception n°{receipt_number}"
             )
 
-            total_received_amount += Decimal(quantity_received) * po_line.unit_price
+            total_received_amount += Decimal(quantity_received) * \
+                po_line.unit_price
 
         purchase_order.total_received_amount = (
             (purchase_order.total_received_amount or Decimal('0'))
@@ -891,11 +1006,11 @@ class ReceiptCreateSerializer(serializers.ModelSerializer):
         receipt.status = 'completed'
         receipt.save()
 
-        # ✅ AUCUN décaissement ici — le signal post_save créera la facture automatique
         receipt.generate_qr_code()
         receipt.save()
 
         return receipt
+
 
 class ReceiptChoiceSerializer(serializers.ModelSerializer):
     po_number = serializers.CharField(
@@ -939,9 +1054,18 @@ class PurchaseReturnLineSerializer(serializers.ModelSerializer):
     lot_number = serializers.CharField(
         source='receipt_line.lot_number', read_only=True)
 
+    # ✅ NOUVEAU : variante
+    variant_sku = serializers.CharField(
+        source='variant.sku', read_only=True)
+    variant_label = serializers.CharField(
+        source='variant.label', read_only=True)
+    has_variants = serializers.BooleanField(
+        source='product.has_variants', read_only=True)
+
     class Meta:
         model = PurchaseReturnLine
         fields = ['id', 'receipt_line', 'product', 'product_name', 'product_code',
+                  'variant', 'variant_sku', 'variant_label', 'has_variants',  # ✅
                   'lot_number', 'quantity', 'unit_price', 'total']
         read_only_fields = ['id', 'total']
 
@@ -1076,7 +1200,9 @@ class PurchaseReturnCreateSerializer(serializers.ModelSerializer):
             quantity = line_data.get('quantity', 0)
 
             try:
-                receipt_line = ReceiptLine.objects.get(id=receipt_line_id)
+                receipt_line = ReceiptLine.objects.select_related(
+                    'product', 'variant'
+                ).get(id=receipt_line_id)
             except ReceiptLine.DoesNotExist:
                 raise serializers.ValidationError(
                     {"lines": f"Ligne de réception {receipt_line_id} introuvable"}
@@ -1099,11 +1225,13 @@ class PurchaseReturnCreateSerializer(serializers.ModelSerializer):
             available = receipt_line.quantity_received - already_returned
 
             if quantity > available:
+                label = receipt_line.product.name
+                if receipt_line.variant_id:
+                    label += f" [{receipt_line.variant.sku}]"
                 raise serializers.ValidationError({
                     "lines": (
                         f"Quantité retournée ({quantity}) dépasse la quantité "
-                        f"disponible ({available}) pour le produit "
-                        f"{receipt_line.product.name}"
+                        f"disponible ({available}) pour le produit {label}"
                     )
                 })
 
@@ -1135,15 +1263,18 @@ class PurchaseReturnCreateSerializer(serializers.ModelSerializer):
             if quantity <= 0:
                 continue
 
-            receipt_line = ReceiptLine.objects.get(
-                id=line_data['receipt_line'])
+            receipt_line = ReceiptLine.objects.select_related(
+                'product', 'variant', 'po_line'
+            ).get(id=line_data['receipt_line'])
             product = receipt_line.product
+            variant = receipt_line.variant  # ✅ NOUVEAU
             unit_price = receipt_line.po_line.unit_price
 
             PurchaseReturnLine.objects.create(
                 purchase_return=purchase_return,
                 receipt_line=receipt_line,
                 product=product,
+                variant=variant,  # ✅ ESSENTIEL
                 quantity=quantity,
                 unit_price=unit_price,
             )
@@ -1154,9 +1285,12 @@ class PurchaseReturnCreateSerializer(serializers.ModelSerializer):
                 lot.save()
 
                 StockMovement.objects.create(
-                    product=product, lot=lot, from_warehouse=lot.warehouse,
+                    product=product, lot=lot,
+                    variant=variant,  # ✅ ESSENTIEL
+                    from_warehouse=lot.warehouse,
                     movement_type='return_out', quantity=quantity,
-                    reference_type='purchase_return', reference_id=purchase_return.id,
+                    reference_type='purchase_return',
+                    reference_id=purchase_return.id,
                     reference_number=return_number,
                     reason=f"Retour fournisseur - {purchase_return.get_reason_display()}",
                     created_by=user

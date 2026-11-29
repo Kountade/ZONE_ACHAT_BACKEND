@@ -1,6 +1,12 @@
 # apps/achats_fournisseurs/models.py
 # ============================================================
-# MODELS COMPLET OPTIMISÉ AVEC INDEX
+# MODELS COMPLET OPTIMISÉ AVEC INDEX + VARIANTES
+# ✅ Supplier / SupplierContact / SupplierProduct
+# ✅ PurchaseOrder / PurchaseOrderLine (variant)
+# ✅ Receipt / ReceiptLine (variant)
+# ✅ PurchaseReturn / PurchaseReturnLine (variant)
+# ✅ SupplierInvoice
+# ✅ FournisseurPaiement
 # ============================================================
 
 from django.db.models import Sum, F
@@ -17,7 +23,7 @@ from django.utils import timezone
 
 from users.models import CustomUser
 from produits_stocks.models import (
-    Product, UnitMeasure, Warehouse, Lot, Stock, StockMovement
+    Product, ProductVariant, UnitMeasure, Warehouse, Lot, Stock, StockMovement
 )
 
 
@@ -61,6 +67,30 @@ def generate_qr_image(data):
     image.save(buffer, format="PNG")
     buffer.seek(0)
     return qr_data, buffer
+
+
+def validate_variant_consistency(product, variant):
+    """
+    ✅ NOUVEAU : Vérifie la cohérence entre un produit et une variante.
+    - Si variant renseigné : variant.product doit == product
+    - Si product.has_variants : variant obligatoire
+    - Si product.has_variants == False : variant doit être None
+    """
+    if variant is not None:
+        if product is None:
+            raise ValidationError(
+                "Impossible de définir une variante sans produit.")
+        if variant.product_id != product.id:
+            raise ValidationError(
+                {"variant": "La variante ne correspond pas au produit."})
+        if not product.has_variants:
+            raise ValidationError(
+                {"variant": f"Le produit '{product.name}' n'a pas de variantes."})
+    else:
+        if product is not None and product.has_variants:
+            raise ValidationError(
+                {"variant": f"Le produit '{product.name}' a des variantes : "
+                 "une variante est obligatoire."})
 
 
 # ============================================================
@@ -214,6 +244,13 @@ class SupplierProduct(models.Model):
         Supplier, on_delete=models.CASCADE, related_name='products')
     product = models.ForeignKey(
         Product, on_delete=models.CASCADE, related_name='suppliers')
+
+    # ✅ NOUVEAU : variante optionnelle du produit fournisseur
+    variant = models.ForeignKey(
+        ProductVariant, on_delete=models.CASCADE,
+        null=True, blank=True, related_name='supplier_products',
+        verbose_name="Variante")
+
     supplier_sku = models.CharField(
         max_length=100, blank=True, verbose_name="Référence fournisseur")
     purchase_price = models.DecimalField(
@@ -229,15 +266,35 @@ class SupplierProduct(models.Model):
     class Meta:
         verbose_name = "Produit fournisseur"
         verbose_name_plural = "Produits fournisseurs"
-        unique_together = ['supplier', 'product']
+        # ✅ MODIFIÉ : intègre la variante dans l'unicité
+        constraints = [
+            models.UniqueConstraint(
+                fields=['supplier', 'product', 'variant'],
+                name='uniq_supplier_product_variant',
+            ),
+        ]
         indexes = [
             models.Index(fields=['supplier', 'is_active'],
                          name='supprod_sup_active_idx'),
             models.Index(fields=['product'], name='supprod_product_idx'),
+            models.Index(fields=['variant'], name='supprod_variant_idx'),  # ✅
         ]
 
     def __str__(self):
-        return f"{self.supplier.name} - {self.product.name}"
+        label = self.product.name
+        if self.variant_id:
+            label += f" [{self.variant.sku}]"
+        return f"{self.supplier.name} - {label}"
+
+    def clean(self):
+        # ✅ NOUVEAU : cohérence variant ↔ product
+        if self.variant_id and self.variant.product_id != self.product_id:
+            raise ValidationError(
+                {"variant": "La variante ne correspond pas au produit."})
+
+    def save(self, *args, **kwargs):
+        self.clean()
+        super().save(*args, **kwargs)
 
 
 # ============================================================
@@ -471,6 +528,13 @@ class PurchaseOrderLine(models.Model):
     purchase_order = models.ForeignKey(
         PurchaseOrder, on_delete=models.CASCADE, related_name='lines')
     product = models.ForeignKey(Product, on_delete=models.CASCADE)
+
+    # ✅ NOUVEAU : variante optionnelle (obligatoire si product.has_variants)
+    variant = models.ForeignKey(
+        ProductVariant, on_delete=models.PROTECT,
+        null=True, blank=True, related_name='purchase_order_lines',
+        verbose_name="Variante")
+
     quantity = models.IntegerField(verbose_name="Quantité commandée")
     quantity_received = models.IntegerField(
         default=0, verbose_name="Quantité reçue")
@@ -490,16 +554,40 @@ class PurchaseOrderLine(models.Model):
         indexes = [
             models.Index(fields=['purchase_order'], name='pol_po_idx'),
             models.Index(fields=['product'], name='pol_product_idx'),
+            models.Index(fields=['variant'], name='pol_variant_idx'),  # ✅
         ]
 
     def __str__(self):
-        return f"{self.purchase_order.po_number} - {self.product.name}"
+        label = self.product.name
+        if self.variant_id:
+            label += f" [{self.variant.sku}]"
+        return f"{self.purchase_order.po_number} - {label}"
 
     @property
     def quantity_remaining(self):
         return self.quantity - self.quantity_received
 
+    @property
+    def label(self):
+        """Libellé complet produit + variante."""
+        base = self.product.name
+        if self.variant_id:
+            base += f" [{self.variant.label or self.variant.sku}]"
+        return base
+
+    @property
+    def effective_unit_price(self):
+        """Prix d'achat effectif : override variante sinon produit."""
+        if self.variant_id and self.variant.purchase_price is not None:
+            return self.variant.purchase_price
+        return self.product.purchase_price
+
+    def clean(self):
+        # ✅ NOUVEAU
+        validate_variant_consistency(self.product, self.variant)
+
     def save(self, *args, **kwargs):
+        self.clean()
         self.total = (self.quantity * self.unit_price) - self.discount
         super().save(*args, **kwargs)
         self.purchase_order.calculate_totals()
@@ -702,6 +790,13 @@ class ReceiptLine(models.Model):
     po_line = models.ForeignKey(
         PurchaseOrderLine, on_delete=models.CASCADE, related_name='receipt_lines')
     product = models.ForeignKey(Product, on_delete=models.CASCADE)
+
+    # ✅ NOUVEAU : variante (héritée du po_line, mais stockée pour historique)
+    variant = models.ForeignKey(
+        ProductVariant, on_delete=models.PROTECT,
+        null=True, blank=True, related_name='receipt_lines',
+        verbose_name="Variante")
+
     quantity_ordered = models.IntegerField(verbose_name="Quantité commandée")
     quantity_received = models.IntegerField(verbose_name="Quantité reçue")
     quantity_damaged = models.IntegerField(
@@ -732,12 +827,21 @@ class ReceiptLine(models.Model):
             models.Index(fields=['receipt'], name='recl_receipt_idx'),
             models.Index(fields=['po_line'], name='recl_poline_idx'),
             models.Index(fields=['product'], name='recl_product_idx'),
+            models.Index(fields=['variant'], name='recl_variant_idx'),  # ✅
         ]
 
     def __str__(self):
-        return f"{self.receipt.receipt_number} - {self.product.name}"
+        label = self.product.name
+        if self.variant_id:
+            label += f" [{self.variant.sku}]"
+        return f"{self.receipt.receipt_number} - {label}"
+
+    def clean(self):
+        # ✅ NOUVEAU
+        validate_variant_consistency(self.product, self.variant)
 
     def save(self, *args, **kwargs):
+        self.clean()
         super().save(*args, **kwargs)
         total_received = ReceiptLine.objects.filter(po_line=self.po_line).aggregate(
             total=Sum('quantity_received')
@@ -838,6 +942,13 @@ class PurchaseReturnLine(models.Model):
     receipt_line = models.ForeignKey(
         ReceiptLine, on_delete=models.CASCADE, related_name='return_lines')
     product = models.ForeignKey(Product, on_delete=models.CASCADE)
+
+    # ✅ NOUVEAU : variante
+    variant = models.ForeignKey(
+        ProductVariant, on_delete=models.PROTECT,
+        null=True, blank=True, related_name='purchase_return_lines',
+        verbose_name="Variante")
+
     quantity = models.IntegerField(verbose_name="Quantité retournée")
     unit_price = models.DecimalField(
         max_digits=10, decimal_places=2, verbose_name="Prix unitaire")
@@ -851,12 +962,21 @@ class PurchaseReturnLine(models.Model):
             models.Index(fields=['purchase_return'], name='pretl_return_idx'),
             models.Index(fields=['receipt_line'], name='pretl_recline_idx'),
             models.Index(fields=['product'], name='pretl_product_idx'),
+            models.Index(fields=['variant'], name='pretl_variant_idx'),  # ✅
         ]
 
     def __str__(self):
-        return f"{self.purchase_return.return_number} - {self.product.name}"
+        label = self.product.name
+        if self.variant_id:
+            label += f" [{self.variant.sku}]"
+        return f"{self.purchase_return.return_number} - {label}"
+
+    def clean(self):
+        # ✅ NOUVEAU
+        validate_variant_consistency(self.product, self.variant)
 
     def save(self, *args, **kwargs):
+        self.clean()
         self.total = self.quantity * self.unit_price
         super().save(*args, **kwargs)
 

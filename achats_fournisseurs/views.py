@@ -1,6 +1,6 @@
 # apps/achats_fournisseurs/views.py
 # ============================================================
-# VIEWS COMPLET OPTIMISÉ - VERSION FINALE CORRIGÉE
+# VIEWS COMPLET OPTIMISÉ - VERSION FINALE CORRIGÉE + VARIANTES
 # ============================================================
 
 from rest_framework import viewsets, status, permissions
@@ -23,9 +23,12 @@ from .serializers import (
     PurchaseOrderListSerializer, PurchaseOrderDetailSerializer,
     PurchaseOrderCreateSerializer, PurchaseOrderUpdateSerializer,
     PurchaseOrderApproveSerializer, PurchaseOrderLiteSerializer,
+    PurchaseOrderLineSerializer,  # ✅ NOUVEAU
     ReceiptListSerializer, ReceiptDetailSerializer, ReceiptCreateSerializer,
     ReceiptChoiceSerializer, ReceiptLiteSerializer,
+    ReceiptLineSerializer,  # ✅ NOUVEAU
     PurchaseReturnSerializer, PurchaseReturnCreateSerializer,
+    PurchaseReturnLineSerializer,  # ✅ NOUVEAU
     SupplierInvoiceListSerializer, SupplierInvoiceDetailSerializer,
     SupplierInvoiceCreateSerializer, SupplierInvoiceUpdateSerializer,
     SupplierInvoicePaymentSerializer, SupplierInvoiceLiteSerializer,
@@ -184,8 +187,10 @@ class SupplierViewSet(viewsets.ModelViewSet):
     @action(detail=True, methods=['get'])
     def products(self, request, pk=None):
         supplier = self.get_object()
+        # ✅ MODIFIÉ : select_related variant
         products = supplier.products.filter(
-            is_active=True).select_related('product')
+            is_active=True
+        ).select_related('product', 'variant')  # ✅
         serializer = SupplierProductSerializer(products, many=True)
         return Response(serializer.data)
 
@@ -195,6 +200,7 @@ class SupplierViewSet(viewsets.ModelViewSet):
         orders = (
             supplier.purchase_orders
             .select_related('supplier')
+            .prefetch_related('lines', 'lines__product', 'lines__variant')  # ✅
             .order_by('-order_date')[:50]
         )
         serializer = PurchaseOrderListSerializer(orders, many=True)
@@ -229,6 +235,8 @@ class PurchaseOrderViewSet(viewsets.ModelViewSet):
             return PurchaseOrderUpdateSerializer
         elif self.action in ['for_select', 'available_for_receipt']:
             return PurchaseOrderLiteSerializer
+        elif self.action == 'lines':
+            return PurchaseOrderLineSerializer  # ✅ NOUVEAU
         return PurchaseOrderDetailSerializer
 
     def get_serializer_context(self):
@@ -237,10 +245,13 @@ class PurchaseOrderViewSet(viewsets.ModelViewSet):
         return context
 
     def get_queryset(self):
+        # ✅ MODIFIÉ : ajout de lines__variant dans prefetch
         queryset = (
             PurchaseOrder.objects
             .select_related('supplier', 'created_by', 'approved_by')
-            .prefetch_related('lines', 'lines__product')
+            .prefetch_related(
+                'lines', 'lines__product', 'lines__variant'  # ✅
+            )
             .order_by('-order_date', '-id')
         )
 
@@ -294,6 +305,15 @@ class PurchaseOrderViewSet(viewsets.ModelViewSet):
             except ValueError:
                 pass
 
+        # ✅ NOUVEAU : filtre par variante
+        variant = self.request.query_params.get('variant')
+        if variant:
+            if variant == 'null':
+                queryset = queryset.filter(lines__variant__isnull=True)
+            else:
+                queryset = queryset.filter(lines__variant_id=variant)
+            queryset = queryset.distinct()
+
         ordering = self.request.query_params.get('ordering', '-order_date')
         if ordering:
             queryset = queryset.order_by(ordering)
@@ -321,10 +341,12 @@ class PurchaseOrderViewSet(viewsets.ModelViewSet):
 
     @action(detail=False, methods=['get'])
     def available_for_receipt(self, request):
+        # ✅ MODIFIÉ : prefetch avec variant
         queryset = (
             PurchaseOrder.objects
             .filter(status__in=['confirmed', 'partial'], is_fully_received=False)
             .select_related('supplier')
+            .prefetch_related('lines', 'lines__product', 'lines__variant')  # ✅
             .order_by('-order_date')
         )
 
@@ -345,6 +367,33 @@ class PurchaseOrderViewSet(viewsets.ModelViewSet):
             return self.get_paginated_response(serializer.data)
 
         serializer = PurchaseOrderLiteSerializer(queryset, many=True)
+        return Response(serializer.data)
+
+    @action(detail=True, methods=['get'])
+    def lines(self, request, pk=None):
+        """
+        ✅ NOUVEAU : GET /purchase-orders/{id}/lines/
+        Liste les lignes de la commande avec variantes (utile côté frontend
+        pour afficher le formulaire de réception avec le bon variant).
+        """
+        purchase_order = self.get_object()
+        lines = (
+            purchase_order.lines
+            .select_related('product', 'variant')
+            .order_by('id')
+        )
+
+        # ✅ Filtre optionnel par variante
+        variant = request.query_params.get('variant')
+        if variant:
+            if variant == 'null':
+                lines = lines.filter(variant__isnull=True)
+            else:
+                lines = lines.filter(variant_id=variant)
+
+        serializer = PurchaseOrderLineSerializer(
+            lines, many=True, context={'request': request}
+        )
         return Response(serializer.data)
 
     @action(detail=True, methods=['post'])
@@ -404,8 +453,12 @@ class PurchaseOrderViewSet(viewsets.ModelViewSet):
     @action(detail=True, methods=['get'])
     def receipts(self, request, pk=None):
         purchase_order = self.get_object()
-        receipts = purchase_order.receipts.select_related(
-            'warehouse', 'created_by')
+        # ✅ MODIFIÉ : prefetch lines__variant
+        receipts = (
+            purchase_order.receipts
+            .select_related('warehouse', 'created_by')
+            .prefetch_related('lines', 'lines__product', 'lines__variant')  # ✅
+        )
         serializer = ReceiptListSerializer(
             receipts, many=True, context={'request': request})
         return Response(serializer.data)
@@ -464,6 +517,8 @@ class ReceiptViewSet(viewsets.ModelViewSet):
             return ReceiptCreateSerializer
         elif self.action == 'available_for_invoice':
             return ReceiptLiteSerializer
+        elif self.action == 'lines':
+            return ReceiptLineSerializer  # ✅ NOUVEAU
         return ReceiptDetailSerializer
 
     def get_serializer_context(self):
@@ -472,6 +527,7 @@ class ReceiptViewSet(viewsets.ModelViewSet):
         return context
 
     def get_queryset(self):
+        # ✅ MODIFIÉ : ajout de lines__variant
         queryset = (
             Receipt.objects
             .select_related(
@@ -481,7 +537,9 @@ class ReceiptViewSet(viewsets.ModelViewSet):
                 'created_by',
                 'supplier_invoice',
             )
-            .prefetch_related('lines', 'lines__product', 'lines__lot')
+            .prefetch_related(
+                'lines', 'lines__product', 'lines__variant', 'lines__lot'  # ✅
+            )
             .order_by('-receipt_date', '-id')
         )
 
@@ -533,6 +591,15 @@ class ReceiptViewSet(viewsets.ModelViewSet):
                 Q(purchase_order__supplier__name__icontains=search)
             )
 
+        # ✅ NOUVEAU : filtre par variante
+        variant = self.request.query_params.get('variant')
+        if variant:
+            if variant == 'null':
+                queryset = queryset.filter(lines__variant__isnull=True)
+            else:
+                queryset = queryset.filter(lines__variant_id=variant)
+            queryset = queryset.distinct()
+
         ordering = self.request.query_params.get('ordering', '-receipt_date')
         if ordering:
             queryset = queryset.order_by(ordering)
@@ -565,6 +632,31 @@ class ReceiptViewSet(viewsets.ModelViewSet):
             return self.get_paginated_response(serializer.data)
 
         serializer = ReceiptLiteSerializer(queryset, many=True)
+        return Response(serializer.data)
+
+    @action(detail=True, methods=['get'])
+    def lines(self, request, pk=None):
+        """
+        ✅ NOUVEAU : GET /receipts/{id}/lines/
+        Liste les lignes de réception avec variantes.
+        """
+        receipt = self.get_object()
+        lines = (
+            receipt.lines
+            .select_related('product', 'variant', 'lot', 'po_line')
+            .order_by('id')
+        )
+
+        variant = request.query_params.get('variant')
+        if variant:
+            if variant == 'null':
+                lines = lines.filter(variant__isnull=True)
+            else:
+                lines = lines.filter(variant_id=variant)
+
+        serializer = ReceiptLineSerializer(
+            lines, many=True, context={'request': request}
+        )
         return Response(serializer.data)
 
     @action(detail=True, methods=['post'])
@@ -636,6 +728,8 @@ class PurchaseReturnViewSet(viewsets.ModelViewSet):
     def get_serializer_class(self):
         if self.action == 'create':
             return PurchaseReturnCreateSerializer
+        elif self.action == 'lines':
+            return PurchaseReturnLineSerializer  # ✅ NOUVEAU
         return PurchaseReturnSerializer
 
     def get_serializer_context(self):
@@ -644,13 +738,16 @@ class PurchaseReturnViewSet(viewsets.ModelViewSet):
         return context
 
     def get_queryset(self):
+        # ✅ MODIFIÉ : ajout lines__variant
         queryset = (
             PurchaseReturn.objects
             .select_related(
                 'purchase_order', 'purchase_order__supplier',
                 'receipt', 'created_by'
             )
-            .prefetch_related('lines', 'lines__product')
+            .prefetch_related(
+                'lines', 'lines__product', 'lines__variant'  # ✅
+            )
             .order_by('-return_date', '-id')
         )
 
@@ -695,6 +792,15 @@ class PurchaseReturnViewSet(viewsets.ModelViewSet):
             except ValueError:
                 pass
 
+        # ✅ NOUVEAU : filtre par variante
+        variant = self.request.query_params.get('variant')
+        if variant:
+            if variant == 'null':
+                queryset = queryset.filter(lines__variant__isnull=True)
+            else:
+                queryset = queryset.filter(lines__variant_id=variant)
+            queryset = queryset.distinct()
+
         ordering = self.request.query_params.get('ordering', '-return_date')
         if ordering:
             queryset = queryset.order_by(ordering)
@@ -703,6 +809,30 @@ class PurchaseReturnViewSet(viewsets.ModelViewSet):
 
     def perform_create(self, serializer):
         serializer.save()
+
+    @action(detail=True, methods=['get'])
+    def lines(self, request, pk=None):
+        """
+        ✅ NOUVEAU : GET /purchase-returns/{id}/lines/
+        """
+        purchase_return = self.get_object()
+        lines = (
+            purchase_return.lines
+            .select_related('product', 'variant', 'receipt_line')
+            .order_by('id')
+        )
+
+        variant = request.query_params.get('variant')
+        if variant:
+            if variant == 'null':
+                lines = lines.filter(variant__isnull=True)
+            else:
+                lines = lines.filter(variant_id=variant)
+
+        serializer = PurchaseReturnLineSerializer(
+            lines, many=True, context={'request': request}
+        )
+        return Response(serializer.data)
 
     @action(detail=True, methods=['post'])
     def approve(self, request, pk=None):
@@ -1223,7 +1353,7 @@ class AchatsDashboardStatsViewSet(viewsets.ViewSet):
         ).count()
 
         # ============================================================
-        # TOP FOURNISSEURS - alias UNIQUES (important !)
+        # TOP FOURNISSEURS - alias UNIQUES
         # ============================================================
         top_suppliers = (
             Supplier.objects
