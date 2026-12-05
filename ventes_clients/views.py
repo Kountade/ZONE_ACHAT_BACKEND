@@ -206,7 +206,8 @@ def _delivery_queryset():
                 'lignes',
                 queryset=(
                     ClientDeliveryLigne.objects
-                    .select_related('product', 'variant', 'client_stock_ligne')  # ✅ VARIANTES
+                    # ✅ VARIANTES
+                    .select_related('product', 'variant', 'client_stock_ligne')
                 ),
             ),
         )
@@ -847,7 +848,8 @@ class VenteViewSet(viewsets.ModelViewSet):
 
         try:
             # ✅ VARIANTES : select_related('variant')
-            lines = list(vente.lines.select_related('product', 'variant').all())
+            lines = list(vente.lines.select_related(
+                'product', 'variant').all())
 
             # ✅ VARIANTES : map par (product_id, variant_id)
             stock_map = {}
@@ -1286,7 +1288,8 @@ class VenteViewSet(viewsets.ModelViewSet):
         movements = StockMovement.objects.filter(
             reference_type='sale',
             reference_id=vente.id,
-        ).select_related('product', 'lot', 'variant').order_by('-created_at')  # ✅ VARIANTES
+            # ✅ VARIANTES
+        ).select_related('product', 'lot', 'variant').order_by('-created_at')
         from produits_stocks.serializers import StockMovementSerializer
         serializer = StockMovementSerializer(movements, many=True)
         return Response(serializer.data)
@@ -3565,7 +3568,8 @@ class ClientDeliveryViewSet(viewsets.ModelViewSet):
     @action(detail=True, methods=['get'], url_path='lignes')
     def get_lignes(self, request, pk=None):
         delivery = self.get_object()
-        lignes = delivery.lignes.select_related('product', 'variant').all()  # ✅ VARIANTES
+        lignes = delivery.lignes.select_related(
+            'product', 'variant').all()  # ✅ VARIANTES
         serializer = ClientDeliveryLigneSerializer(
             lignes, many=True, context={'request': request}
         )
@@ -3750,7 +3754,8 @@ class ClientDeliveryRequestViewSet(viewsets.ViewSet):
                     ))
 
                 ClientDeliveryLigne.objects.bulk_create(lignes_to_create)
-                delivery.total_quantity = sum(l.quantity for l in lignes_to_create)
+                delivery.total_quantity = sum(
+                    l.quantity for l in lignes_to_create)
 
             delivery.save()
 

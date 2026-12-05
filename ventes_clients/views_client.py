@@ -2,6 +2,8 @@
 # ============================================================
 # ESPACE CLIENT — LOGICIEL B
 # ✅ ZÉRO N+1 — Optimisé pour 10 000+ lignes < 1s
+# ✅ Support complet des variantes (ProductVariant)
+# ✅ Codes-barres des variantes exposés au client
 # ============================================================
 
 from rest_framework import viewsets, permissions, status
@@ -76,12 +78,14 @@ def _vente_detail_queryset():
     """
     Queryset Vente détail ultra-optimisé :
     charge en profondeur toutes les relations utilisées par VenteDetailSerializer.
+    ✅ VARIANTES : lines__variant préchargé
     """
     return (
         Vente.objects
         .select_related('client', 'warehouse', 'created_by')
         .prefetch_related(
             'lines__product',
+            'lines__variant',   # ✅ VARIANTES
             'lines__lot',
             'devis_source',
             Prefetch(
@@ -164,7 +168,8 @@ def _delivery_queryset_base():
     """
     Queryset ClientDelivery optimisé :
     - select_related : client, client_stock, created_by, validated_by
-    - prefetch_related : lignes__product
+    - prefetch_related : lignes__product, lignes__variant
+    ✅ VARIANTES : variant préchargé
     """
     return (
         ClientDelivery.objects
@@ -176,7 +181,9 @@ def _delivery_queryset_base():
                 'lignes',
                 queryset=(
                     ClientDeliveryLigne.objects
-                    .select_related('product', 'client_stock_ligne')
+                    .select_related(
+                        'product', 'variant', 'client_stock_ligne'  # ✅ VARIANTES
+                    )
                 ),
             ),
         )
@@ -268,7 +275,6 @@ class ClientSpaceViewSet(viewsets.GenericViewSet):
         if not client:
             return self._no_client_response()
 
-        # ✅ queryset optimisé : select_related + prefetch + annotation
         ventes = _vente_queryset_base().filter(client=client).order_by('-sale_date')
 
         status_filter = request.query_params.get('status')
@@ -283,7 +289,6 @@ class ClientSpaceViewSet(viewsets.GenericViewSet):
         if date_to:
             ventes = ventes.filter(sale_date__date__lte=date_to)
 
-        # ✅ 1 seule requête d'agrégation
         stats = self._compute_vente_stats(ventes)
 
         return self._paginated_response(
@@ -301,7 +306,6 @@ class ClientSpaceViewSet(viewsets.GenericViewSet):
             return self._no_client_response()
 
         try:
-            # ✅ queryset détail avec prefetch profond
             vente = _vente_detail_queryset().get(id=pk, client=client)
         except Vente.DoesNotExist:
             return Response(
@@ -330,7 +334,6 @@ class ClientSpaceViewSet(viewsets.GenericViewSet):
         if status_filter:
             factures = factures.filter(status=status_filter)
 
-        # ✅ 1 seule agrégation
         agg = factures.aggregate(
             total_invoices=Count('id'),
             total_amount=Coalesce(
@@ -366,7 +369,6 @@ class ClientSpaceViewSet(viewsets.GenericViewSet):
             facture__client=client
         ).order_by('-payment_date')
 
-        # ✅ 1 seule agrégation
         agg = paiements.aggregate(
             total_payments=Count('id'),
             total_amount=Coalesce(
@@ -409,7 +411,6 @@ class ClientSpaceViewSet(viewsets.GenericViewSet):
 
         wallet, _ = ClientWallet.objects.get_or_create(client=client)
 
-        # ✅ select_related created_by pour éviter N+1 dans WalletTransactionSerializer
         transactions = (
             wallet.transactions
             .select_related('created_by')
@@ -432,12 +433,14 @@ class ClientSpaceViewSet(viewsets.GenericViewSet):
     # ============================================================
     @action(detail=False, methods=['get'], url_path='my-stock')
     def my_stock(self, request):
-        """Stock de marchandises déposées chez le client — ZÉRO N+1."""
+        """
+        Stock de marchandises déposées chez le client — ZÉRO N+1.
+        ✅ VARIANTES : variant préchargé (le client voit SKU + label).
+        """
         client = self._get_client(request)
         if not client:
             return self._no_client_response()
 
-        # ✅ prefetch lignes__product et product__unit en une passe
         stock = (
             ClientStock.objects
             .select_related('client')
@@ -446,8 +449,10 @@ class ClientSpaceViewSet(viewsets.GenericViewSet):
                     'lignes',
                     queryset=(
                         ClientStockLigne.objects
-                        .select_related('product', 'product__unit')
-                        .order_by('product__name')
+                        .select_related(
+                            'product', 'product__unit', 'variant'   # ✅ VARIANTES
+                        )
+                        .order_by('product__name', 'variant__sku')
                     ),
                 ),
             )
@@ -478,7 +483,10 @@ class ClientSpaceViewSet(viewsets.GenericViewSet):
     # ============================================================
     @action(detail=False, methods=['get'], url_path='my-stock-movements')
     def my_stock_movements(self, request):
-        """Historique des mouvements de mon stock — ZÉRO N+1."""
+        """
+        Historique des mouvements de mon stock — ZÉRO N+1.
+        ✅ VARIANTES : variant exposé.
+        """
         client = self._get_client(request)
         if not client:
             return self._no_client_response()
@@ -501,10 +509,12 @@ class ClientSpaceViewSet(viewsets.GenericViewSet):
         date_from = request.query_params.get('date_from')
         date_to = request.query_params.get('date_to')
 
-        # ✅ Queryset optimisé avec select_related + client_stock__client
+        # ✅ select_related inclut maintenant variant
         movements_qs = (
             ClientStockMovement.objects
-            .select_related('product', 'created_by', 'client_stock__client')
+            .select_related(
+                'product', 'variant', 'created_by', 'client_stock__client'  # ✅ VARIANTES
+            )
             .filter(client_stock=stock)
         )
 
@@ -515,7 +525,6 @@ class ClientSpaceViewSet(viewsets.GenericViewSet):
         if date_to:
             movements_qs = movements_qs.filter(created_at__date__lte=date_to)
 
-        # ✅ 1 seule requête d'agrégation pour les stats
         stats_agg = ClientStockMovement.objects.filter(
             client_stock=stock
         ).aggregate(
@@ -555,14 +564,16 @@ class ClientSpaceViewSet(viewsets.GenericViewSet):
     # ============================================================
     @action(detail=False, methods=['get'], url_path='my-deliveries')
     def my_deliveries(self, request):
-        """Suivi des livraisons — ZÉRO N+1 (sans pagination)."""
+        """
+        Suivi des livraisons — ZÉRO N+1 (sans pagination).
+        ✅ VARIANTES : lignes__variant préchargées.
+        """
         client = self._get_client(request)
         if not client:
             return self._no_client_response()
 
         status_filter = request.query_params.get('status')
 
-        # ✅ queryset optimisé
         deliveries_qs = _delivery_queryset_base().filter(client=client)
 
         if status_filter:
@@ -570,7 +581,6 @@ class ClientSpaceViewSet(viewsets.GenericViewSet):
 
         deliveries_qs = deliveries_qs.order_by('-created_at')
 
-        # ✅ 1 seule agrégation au lieu de 7 .filter().count()
         stats_agg = ClientDelivery.objects.filter(client=client).aggregate(
             total=Count('id'),
             pending=Count('id', filter=Q(status='pending')),
@@ -612,7 +622,6 @@ class ClientSpaceViewSet(viewsets.GenericViewSet):
             return self._no_client_response()
 
         try:
-            # ✅ queryset optimisé
             delivery = _delivery_queryset_base().get(id=pk, client=client)
         except ClientDelivery.DoesNotExist:
             return Response(
@@ -633,6 +642,7 @@ class ClientSpaceViewSet(viewsets.GenericViewSet):
         """
         Le client crée une demande de livraison.
         ✅ Optimisé : 1 requête pour stock + N lignes bulk_create.
+        ✅ VARIANTES : clé unique = (product_id, variant_id)
         """
         client = self._get_client(request)
         if not client:
@@ -646,7 +656,6 @@ class ClientSpaceViewSet(viewsets.GenericViewSet):
 
         try:
             with transaction.atomic():
-                # ✅ 1 requête pour le stock
                 client_stock = ClientStock.objects.filter(
                     client=client).first()
 
@@ -657,18 +666,42 @@ class ClientSpaceViewSet(viewsets.GenericViewSet):
                         status=status.HTTP_400_BAD_REQUEST
                     )
 
-                # ✅ 1 requête pour TOUTES les lignes de stock
-                product_ids = [
-                    l['product'].id if hasattr(l['product'], 'id')
-                    else l['product']
-                    for l in data['lignes']
-                ]
+                # ✅ Construire la liste (product_id, variant_id) demandée
+                requested_keys = []
+                for l in data['lignes']:
+                    pid = l['product'].id if hasattr(
+                        l['product'], 'id') else l['product']
+                    vid = None
+                    # On accepte 'variant' (objet) ou 'variant_id'
+                    v_obj = l.get('variant')
+                    v_id = l.get('variant_id')
+                    if v_obj is not None:
+                        vid = v_obj.id if hasattr(v_obj, 'id') else v_obj
+                    elif v_id is not None:
+                        vid = v_id
+                    requested_keys.append((pid, vid))
+
+                # ✅ 1 requête pour toutes les lignes de stock possibles
+                product_ids = {k[0] for k in requested_keys}
+                variant_ids = {k[1]
+                               for k in requested_keys if k[1] is not None}
+
+                stock_lignes_qs = (
+                    ClientStockLigne.objects
+                    .select_related('product', 'variant')
+                    .filter(stock=client_stock, product_id__in=product_ids)
+                )
+                if variant_ids:
+                    stock_lignes_qs = stock_lignes_qs.filter(
+                        Q(variant_id__in=variant_ids) | Q(variant__isnull=True)
+                    )
+                else:
+                    stock_lignes_qs = stock_lignes_qs.filter(
+                        variant__isnull=True)
 
                 stock_lignes_map = {
-                    sl.product_id: sl
-                    for sl in ClientStockLigne.objects
-                    .select_related('product')
-                    .filter(stock=client_stock, product_id__in=product_ids)
+                    (sl.product_id, sl.variant_id): sl
+                    for sl in stock_lignes_qs
                 }
 
                 # ✅ Validation en mémoire
@@ -679,16 +712,29 @@ class ClientSpaceViewSet(viewsets.GenericViewSet):
                         if hasattr(ligne_data['product'], 'id')
                         else ligne_data['product']
                     )
+                    v_obj = ligne_data.get('variant')
+                    variant_id = (
+                        v_obj.id if v_obj is not None and hasattr(v_obj, 'id')
+                        else v_obj
+                    ) or ligne_data.get('variant_id')
+
                     quantity = Decimal(str(ligne_data['quantity']))
 
-                    stock_ligne = stock_lignes_map.get(product_id)
+                    stock_ligne = stock_lignes_map.get(
+                        (product_id, variant_id))
                     if not stock_ligne:
+                        label = f"produit {product_id}"
+                        if variant_id:
+                            label += f" / variante {variant_id}"
                         raise ValueError(
-                            f"Le produit {product_id} n'est pas dans votre stock."
+                            f"Le {label} n'est pas dans votre stock."
                         )
                     if stock_ligne.quantity < quantity:
+                        label = stock_ligne.product.name
+                        if stock_ligne.variant_id:
+                            label += f" [{stock_ligne.variant.sku}]"
                         raise ValueError(
-                            f"Stock insuffisant pour {stock_ligne.product.name}. "
+                            f"Stock insuffisant pour {label}. "
                             f"Disponible : {stock_ligne.quantity}, "
                             f"Demandé : {quantity}"
                         )
@@ -696,6 +742,7 @@ class ClientSpaceViewSet(viewsets.GenericViewSet):
                     lignes_to_create.append(
                         ClientDeliveryLigne(
                             product_id=product_id,
+                            variant_id=variant_id,   # ✅ VARIANTES
                             client_stock_ligne=stock_ligne,
                             quantity=quantity,
                             unit_price=stock_ligne.unit_price or 0,
@@ -718,7 +765,6 @@ class ClientSpaceViewSet(viewsets.GenericViewSet):
                     created_by_client=True,
                 )
 
-                # ✅ bulk_create : 1 requête pour N lignes
                 for ligne in lignes_to_create:
                     ligne.delivery = delivery
                 ClientDeliveryLigne.objects.bulk_create(lignes_to_create)
@@ -730,7 +776,6 @@ class ClientSpaceViewSet(viewsets.GenericViewSet):
                     f"par {request.user.email} ({delivery.total_quantity} unités)"
                 )
 
-                # ✅ Recharger optimisé pour la réponse
                 delivery = _delivery_queryset_base().get(pk=delivery.pk)
 
                 return Response({
@@ -763,7 +808,7 @@ class ClientSpaceViewSet(viewsets.GenericViewSet):
     def update_my_delivery(self, request, pk=None):
         """
         Le client modifie sa demande (statut 'pending' uniquement).
-        ✅ Optimisé : validation en mémoire, bulk_create.
+        ✅ VARIANTES : clé unique = (product_id, variant_id)
         """
         client = self._get_client(request)
         if not client:
@@ -809,18 +854,41 @@ class ClientSpaceViewSet(viewsets.GenericViewSet):
                     delivery.lignes.all().delete()
 
                     client_stock = delivery.client_stock
-                    product_ids = [
-                        l['product'].id if hasattr(l['product'], 'id')
-                        else l['product']
-                        for l in data['lignes']
-                    ]
 
-                    # ✅ 1 requête pour toutes les lignes de stock
-                    stock_lignes_map = {
-                        sl.product_id: sl
-                        for sl in ClientStockLigne.objects
-                        .select_related('product')
+                    requested_keys = []
+                    for l in data['lignes']:
+                        pid = l['product'].id if hasattr(
+                            l['product'], 'id') else l['product']
+                        v_obj = l.get('variant')
+                        v_id = l.get('variant_id')
+                        vid = None
+                        if v_obj is not None:
+                            vid = v_obj.id if hasattr(v_obj, 'id') else v_obj
+                        elif v_id is not None:
+                            vid = v_id
+                        requested_keys.append((pid, vid))
+
+                    product_ids = {k[0] for k in requested_keys}
+                    variant_ids = {k[1]
+                                   for k in requested_keys if k[1] is not None}
+
+                    stock_lignes_qs = (
+                        ClientStockLigne.objects
+                        .select_related('product', 'variant')
                         .filter(stock=client_stock, product_id__in=product_ids)
+                    )
+                    if variant_ids:
+                        stock_lignes_qs = stock_lignes_qs.filter(
+                            Q(variant_id__in=variant_ids) | Q(
+                                variant__isnull=True)
+                        )
+                    else:
+                        stock_lignes_qs = stock_lignes_qs.filter(
+                            variant__isnull=True)
+
+                    stock_lignes_map = {
+                        (sl.product_id, sl.variant_id): sl
+                        for sl in stock_lignes_qs
                     }
 
                     lignes_to_create = []
@@ -830,22 +898,36 @@ class ClientSpaceViewSet(viewsets.GenericViewSet):
                             if hasattr(ligne_data['product'], 'id')
                             else ligne_data['product']
                         )
+                        v_obj = ligne_data.get('variant')
+                        variant_id = (
+                            v_obj.id if v_obj is not None and hasattr(v_obj, 'id')
+                            else v_obj
+                        ) or ligne_data.get('variant_id')
+
                         quantity = Decimal(str(ligne_data['quantity']))
 
-                        stock_ligne = stock_lignes_map.get(product_id)
+                        stock_ligne = stock_lignes_map.get(
+                            (product_id, variant_id))
                         if not stock_ligne:
+                            label = f"produit {product_id}"
+                            if variant_id:
+                                label += f" / variante {variant_id}"
                             raise ValueError(
-                                f"Le produit {product_id} n'est pas dans votre stock."
+                                f"Le {label} n'est pas dans votre stock."
                             )
                         if stock_ligne.quantity < quantity:
+                            label = stock_ligne.product.name
+                            if stock_ligne.variant_id:
+                                label += f" [{stock_ligne.variant.sku}]"
                             raise ValueError(
-                                f"Stock insuffisant pour {stock_ligne.product.name}"
+                                f"Stock insuffisant pour {label}"
                             )
 
                         lignes_to_create.append(
                             ClientDeliveryLigne(
                                 delivery=delivery,
                                 product_id=product_id,
+                                variant_id=variant_id,   # ✅ VARIANTES
                                 client_stock_ligne=stock_ligne,
                                 quantity=quantity,
                                 unit_price=stock_ligne.unit_price or 0,
@@ -853,11 +935,9 @@ class ClientSpaceViewSet(viewsets.GenericViewSet):
                             )
                         )
 
-                    # ✅ bulk_create
                     ClientDeliveryLigne.objects.bulk_create(lignes_to_create)
                     delivery.recalculate_totals()
 
-                # ✅ Recharger optimisé
                 delivery = _delivery_queryset_base().get(pk=delivery.pk)
 
                 return Response({
@@ -925,7 +1005,6 @@ class ClientSpaceViewSet(viewsets.GenericViewSet):
 
         logger.info(f"❌ Demande client annulée : {delivery.delivery_number}")
 
-        # ✅ Recharger optimisé
         delivery = _delivery_queryset_base().get(pk=delivery.pk)
 
         return Response({
@@ -944,14 +1023,13 @@ class ClientSpaceViewSet(viewsets.GenericViewSet):
         """
         Tableau de bord du client.
         ✅ Optimisé : toutes les stats agrégées en quelques requêtes seulement.
+        ✅ VARIANTES : stock_summary inclut variantes.
         """
         client = self._get_client(request)
         if not client:
             return self._no_client_response()
 
-        # ---------------------------------------------------------
         # 1. Stats ventes (1 requête)
-        # ---------------------------------------------------------
         ventes_stats = Vente.objects.filter(client=client).aggregate(
             total_orders=Count('id'),
             total_spent=Coalesce(
@@ -964,16 +1042,12 @@ class ClientSpaceViewSet(viewsets.GenericViewSet):
             ),
         )
 
-        # ---------------------------------------------------------
         # 2. Stats factures (1 requête)
-        # ---------------------------------------------------------
         factures_stats = Facture.objects.filter(client=client).aggregate(
             total_invoices=Count('id'),
         )
 
-        # ---------------------------------------------------------
         # 3. Stats paiements (1 requête)
-        # ---------------------------------------------------------
         paiements_stats = Paiement.objects.filter(
             facture__client=client
         ).aggregate(
@@ -983,21 +1057,17 @@ class ClientSpaceViewSet(viewsets.GenericViewSet):
             ),
         )
 
-        # ---------------------------------------------------------
-        # 4. Wallet (1-2 requêtes selon get_or_create)
-        # ---------------------------------------------------------
+        # 4. Wallet
         wallet, _ = ClientWallet.objects.get_or_create(client=client)
 
-        # ---------------------------------------------------------
-        # 5. Client stock (1 requête avec prefetch)
-        # ---------------------------------------------------------
+        # 5. Client stock avec variantes
         client_stock = (
             ClientStock.objects
             .prefetch_related(
                 Prefetch(
                     'lignes',
                     queryset=ClientStockLigne.objects.select_related(
-                        'product', 'product__unit'
+                        'product', 'product__unit', 'variant'   # ✅ VARIANTES
                     ),
                 ),
             )
@@ -1005,9 +1075,7 @@ class ClientSpaceViewSet(viewsets.GenericViewSet):
             .first()
         )
 
-        # ---------------------------------------------------------
-        # 6. Stats livraisons (1 requête d'agrégation)
-        # ---------------------------------------------------------
+        # 6. Stats livraisons
         deliveries_stats = ClientDelivery.objects.filter(client=client).aggregate(
             total_deliveries=Count('id'),
             pending=Count('id', filter=Q(status='pending')),
@@ -1017,27 +1085,20 @@ class ClientSpaceViewSet(viewsets.GenericViewSet):
             rejected=Count('id', filter=Q(status='rejected')),
         )
 
-        # ---------------------------------------------------------
-        # 7. 5 dernières ventes (1 requête avec prefetch)
-        # ---------------------------------------------------------
+        # 7. 5 dernières ventes
         recent_sales = (
             _vente_queryset_base()
             .filter(client=client)
             .order_by('-sale_date')[:5]
         )
 
-        # ---------------------------------------------------------
-        # 8. 5 dernières livraisons (1 requête avec prefetch)
-        # ---------------------------------------------------------
+        # 8. 5 dernières livraisons
         recent_deliveries = (
             _delivery_queryset_base()
             .filter(client=client)
             .order_by('-created_at')[:5]
         )
 
-        # ---------------------------------------------------------
-        # Réponse
-        # ---------------------------------------------------------
         return Response({
             'client_info': {
                 'id': client.id,
@@ -1056,7 +1117,7 @@ class ClientSpaceViewSet(viewsets.GenericViewSet):
                 'total_invoices': factures_stats['total_invoices'] or 0,
                 'wallet_balance': float(wallet.balance),
 
-                # Stats stock
+                # Stats stock (✅ VARIANTES incluses)
                 'stock_products': client_stock.nombre_produits if client_stock else 0,
                 'stock_quantity': float(client_stock.total_quantity) if client_stock else 0,
                 'stock_value': float(client_stock.total_value) if client_stock else 0,
