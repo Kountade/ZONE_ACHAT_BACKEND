@@ -1,6 +1,8 @@
 # apps/produits_stocks/serializers.py
 # ============================================================
 # SERIALIZERS - Support complet des variantes
+# ✅ FIX : validation stricte des codes-barres (produit + variante)
+#          "" → None pour éviter les violations d'unicité
 # ============================================================
 
 from rest_framework import serializers
@@ -18,6 +20,24 @@ from .models import (
     ProductOption, ProductOptionValue, ProductVariant,
 )
 from users.models import CustomUser
+
+
+# ============================================================
+# HELPERS
+# ============================================================
+def _normalize_barcode(value):
+    """
+    Convertit un code-barres vide ('' ou espaces) en None.
+    Nécessaire car CharField(unique=True, null=True, blank=True)
+    autorise plusieurs NULL en SQL mais UN SEUL '' → IntegrityError.
+    """
+    if value is None:
+        return None
+    if isinstance(value, str):
+        value = value.strip()
+        if value == "":
+            return None
+    return value
 
 
 # ============================================================
@@ -106,7 +126,7 @@ class UnitMeasureSerializer(serializers.ModelSerializer):
 
 
 # ============================================================
-# ✅ NOUVEAU : PRODUCT VARIANTS SERIALIZERS
+# ✅ PRODUCT VARIANTS SERIALIZERS
 # ============================================================
 class ProductOptionValueSerializer(serializers.ModelSerializer):
     class Meta:
@@ -173,6 +193,7 @@ class ProductVariantWriteSerializer(serializers.ModelSerializer):
             'option_value_ids',
         ]
 
+    # ✅ FIX : SKU unique
     def validate_sku(self, value):
         qs = ProductVariant.objects.exclude(
             id=self.instance.id if self.instance else None
@@ -181,10 +202,27 @@ class ProductVariantWriteSerializer(serializers.ModelSerializer):
             raise serializers.ValidationError("Ce SKU existe déjà.")
         return value
 
+    # ✅ FIX : barcode "" → None + contrôle d'unicité
+    def validate_barcode(self, value):
+        value = _normalize_barcode(value)
+        if value is None:
+            return None
+        qs = ProductVariant.objects.exclude(
+            id=self.instance.id if self.instance else None
+        ).filter(barcode=value)
+        if qs.exists():
+            raise serializers.ValidationError(
+                "Ce code-barres est déjà utilisé par une autre variante.")
+        return value
+
     def _set_options(self, variant, value_ids):
         if value_ids is None:
             return
-        variant.option_values.set(value_ids)
+        # Sécurité : ne lier que des valeurs appartenant au produit parent
+        allowed = ProductOptionValue.objects.filter(
+            option__product=variant.product, id__in=value_ids
+        ).values_list('id', flat=True)
+        variant.option_values.set(list(allowed))
 
     def create(self, validated_data):
         value_ids = validated_data.pop('option_value_ids', [])
@@ -226,7 +264,7 @@ class ProductLiteSerializer(serializers.ModelSerializer):
             'tax_rate', 'has_expiry', 'alert_days',
             'min_stock', 'max_stock',
             'status', 'status_display',
-            'is_featured', 'has_variants',  # ✅ NOUVEAU
+            'is_featured', 'has_variants',
             'image', 'image_url',
             'current_stock',
         ]
@@ -266,7 +304,7 @@ class ProductListSerializer(serializers.ModelSerializer):
             'current_stock', 'current_stock_value',
             'min_stock',
             'status', 'status_display',
-            'has_expiry', 'has_variants',  # ✅ NOUVEAU
+            'has_expiry', 'has_variants',
             'image', 'image_url',
             'is_featured',
         ]
@@ -323,7 +361,7 @@ class ProductDetailSerializer(serializers.ModelSerializer):
             'reorder_point', 'reorder_quantity',
             'image', 'image_url', 'gallery', 'gallery_urls',
             'status', 'status_display', 'is_featured',
-            'has_variants', 'options', 'variants',  # ✅ NOUVEAU
+            'has_variants', 'options', 'variants',
             'current_stock', 'current_stock_value',
             'expired_lots_count', 'expiring_lots_count',
             'created_at', 'updated_at', 'created_by'
@@ -394,8 +432,30 @@ class ProductWriteSerializer(serializers.ModelSerializer):
             'alert_days', 'min_stock', 'max_stock', 'reorder_point',
             'reorder_quantity', 'image', 'gallery', 'gallery_files',
             'clear_image', '_clear_image', 'status', 'is_featured',
-            'has_variants',  # ✅ NOUVEAU
+            'has_variants',
         ]
+
+    # ✅ FIX : code unique
+    def validate_code(self, value):
+        qs = Product.objects.exclude(
+            id=self.instance.id if self.instance else None
+        ).filter(code=value)
+        if qs.exists():
+            raise serializers.ValidationError("Ce code produit existe déjà.")
+        return value
+
+    # ✅ FIX : barcode "" → None + contrôle d'unicité
+    def validate_barcode(self, value):
+        value = _normalize_barcode(value)
+        if value is None:
+            return None
+        qs = Product.objects.exclude(
+            id=self.instance.id if self.instance else None
+        ).filter(barcode=value)
+        if qs.exists():
+            raise serializers.ValidationError(
+                "Ce code-barres est déjà utilisé par un autre produit.")
+        return value
 
     def to_internal_value(self, data):
         validated = super().to_internal_value(data)
@@ -489,9 +549,9 @@ class LotListSerializer(serializers.ModelSerializer):
     warehouse_name = serializers.CharField(
         source='warehouse.name', read_only=True)
     variant_sku = serializers.CharField(
-        source='variant.sku', read_only=True)  # ✅ NOUVEAU
+        source='variant.sku', read_only=True)
     variant_label = serializers.CharField(
-        source='variant.label', read_only=True)  # ✅ NOUVEAU
+        source='variant.label', read_only=True)
     days_until_expiry = serializers.ReadOnlyField()
     status_display = serializers.CharField(
         source='get_status_display', read_only=True)
@@ -502,7 +562,7 @@ class LotListSerializer(serializers.ModelSerializer):
         fields = [
             'id', 'lot_number', 'batch_number',
             'product', 'product_name', 'product_code',
-            'variant', 'variant_sku', 'variant_label',  # ✅ NOUVEAU
+            'variant', 'variant_sku', 'variant_label',
             'warehouse', 'warehouse_name',
             'initial_quantity', 'current_quantity',
             'available_quantity', 'reserved_quantity',
@@ -523,9 +583,9 @@ class LotDetailSerializer(serializers.ModelSerializer):
         source='warehouse.name', read_only=True)
     unit_symbol = serializers.CharField(source='unit.symbol', read_only=True)
     variant_sku = serializers.CharField(
-        source='variant.sku', read_only=True)  # ✅ NOUVEAU
+        source='variant.sku', read_only=True)
     variant_label = serializers.CharField(
-        source='variant.label', read_only=True)  # ✅ NOUVEAU
+        source='variant.label', read_only=True)
     days_until_expiry = serializers.ReadOnlyField()
     is_expired = serializers.ReadOnlyField()
     is_expiring_soon = serializers.ReadOnlyField()
@@ -540,7 +600,7 @@ class LotDetailSerializer(serializers.ModelSerializer):
         fields = [
             'id', 'lot_number', 'batch_number', 'barcode',
             'product', 'product_name', 'product_code', 'product_has_expiry',
-            'variant', 'variant_sku', 'variant_label',  # ✅ NOUVEAU
+            'variant', 'variant_sku', 'variant_label',
             'warehouse', 'warehouse_name',
             'unit', 'unit_symbol',
             'initial_quantity', 'current_quantity',
@@ -562,7 +622,7 @@ class LotWriteSerializer(serializers.ModelSerializer):
         model = Lot
         fields = [
             'lot_number', 'batch_number', 'barcode',
-            'product', 'variant',  # ✅ NOUVEAU
+            'product', 'variant',
             'warehouse', 'unit',
             'initial_quantity', 'current_quantity', 'min_quantity_alert',
             'manufacturing_date', 'expiry_date',
@@ -577,6 +637,10 @@ class LotWriteSerializer(serializers.ModelSerializer):
             raise serializers.ValidationError("Ce numéro de lot existe déjà")
         return value
 
+    # ✅ FIX : barcode vide → None (non unique mais cohérence)
+    def validate_barcode(self, value):
+        return _normalize_barcode(value)
+
     def validate(self, data):
         if data.get('expiry_date') and data.get('manufacturing_date'):
             if data['manufacturing_date'] >= data['expiry_date']:
@@ -585,7 +649,7 @@ class LotWriteSerializer(serializers.ModelSerializer):
         if data.get('current_quantity', 0) < 0:
             raise serializers.ValidationError(
                 {"current_quantity": "La quantité ne peut pas être négative"})
-        # ✅ NOUVEAU : cohérence variant ↔ product
+        # ✅ Cohérence variant ↔ product
         product = data.get('product')
         variant = data.get('variant')
         if variant and product and variant.product_id != product.id:
@@ -603,9 +667,9 @@ class StockSerializer(serializers.ModelSerializer):
     warehouse_name = serializers.CharField(
         source='warehouse.name', read_only=True)
     variant_sku = serializers.CharField(
-        source='variant.sku', read_only=True)  # ✅ NOUVEAU
+        source='variant.sku', read_only=True)
     variant_label = serializers.CharField(
-        source='variant.label', read_only=True)  # ✅ NOUVEAU
+        source='variant.label', read_only=True)
 
     available_quantity = serializers.SerializerMethodField()
     is_low_stock = serializers.SerializerMethodField()
@@ -617,7 +681,7 @@ class StockSerializer(serializers.ModelSerializer):
         model = Stock
         fields = [
             'id', 'product', 'product_name', 'product_code',
-            'variant', 'variant_sku', 'variant_label',  # ✅ NOUVEAU
+            'variant', 'variant_sku', 'variant_label',
             'warehouse', 'warehouse_name',
             'quantity', 'available_quantity', 'reserved_quantity',
             'min_stock', 'max_stock',
@@ -659,7 +723,7 @@ class StockDetailSerializer(serializers.ModelSerializer):
     warehouse_name = serializers.CharField(
         source='warehouse.name', read_only=True)
     variant_sku = serializers.CharField(
-        source='variant.sku', read_only=True)  # ✅ NOUVEAU
+        source='variant.sku', read_only=True)
     available_quantity = serializers.ReadOnlyField()
     lots_fifo = serializers.SerializerMethodField()
 
@@ -667,7 +731,7 @@ class StockDetailSerializer(serializers.ModelSerializer):
         model = Stock
         fields = [
             'id', 'product', 'product_name',
-            'variant', 'variant_sku',  # ✅ NOUVEAU
+            'variant', 'variant_sku',
             'warehouse', 'warehouse_name',
             'quantity', 'available_quantity', 'reserved_quantity',
             'min_stock', 'max_stock',
@@ -687,7 +751,7 @@ class StockMovementSerializer(serializers.ModelSerializer):
     product_name = serializers.CharField(source='product.name', read_only=True)
     lot_number = serializers.CharField(source='lot.lot_number', read_only=True)
     variant_sku = serializers.CharField(
-        source='variant.sku', read_only=True)  # ✅ NOUVEAU
+        source='variant.sku', read_only=True)
     from_warehouse_name = serializers.CharField(
         source='from_warehouse.name', read_only=True)
     to_warehouse_name = serializers.CharField(
@@ -702,7 +766,7 @@ class StockMovementSerializer(serializers.ModelSerializer):
         fields = [
             'id', 'product', 'product_name',
             'lot', 'lot_number',
-            'variant', 'variant_sku',  # ✅ NOUVEAU
+            'variant', 'variant_sku',
             'from_warehouse', 'from_warehouse_name',
             'to_warehouse', 'to_warehouse_name',
             'movement_type', 'movement_type_display',
@@ -718,7 +782,7 @@ class StockMovementCreateSerializer(serializers.ModelSerializer):
     class Meta:
         model = StockMovement
         fields = [
-            'product', 'lot', 'variant',  # ✅ NOUVEAU
+            'product', 'lot', 'variant',
             'from_warehouse', 'to_warehouse',
             'movement_type', 'quantity', 'reference_type',
             'reference_id', 'reference_number', 'reason', 'notes'
@@ -749,7 +813,7 @@ class ExpiryAlertSerializer(serializers.ModelSerializer):
     product_code = serializers.CharField(source='product.code', read_only=True)
     lot_number = serializers.CharField(source='lot.lot_number', read_only=True)
     variant_sku = serializers.CharField(
-        source='lot.variant.sku', read_only=True)  # ✅ NOUVEAU
+        source='lot.variant.sku', read_only=True)
     warehouse_name = serializers.CharField(
         source='warehouse.name', read_only=True)
     severity_display = serializers.CharField(
@@ -760,7 +824,7 @@ class ExpiryAlertSerializer(serializers.ModelSerializer):
         fields = [
             'id', 'lot', 'lot_number',
             'product', 'product_name', 'product_code',
-            'variant_sku',  # ✅ NOUVEAU
+            'variant_sku',
             'warehouse', 'warehouse_name',
             'severity', 'severity_display',
             'days_left', 'message',
@@ -777,9 +841,9 @@ class InventoryLineSerializer(serializers.ModelSerializer):
     product_name = serializers.CharField(source='product.name', read_only=True)
     product_code = serializers.CharField(source='product.code', read_only=True)
     variant_sku = serializers.CharField(
-        source='variant.sku', read_only=True)  # ✅ NOUVEAU
+        source='variant.sku', read_only=True)
     variant_label = serializers.CharField(
-        source='variant.label', read_only=True)  # ✅ NOUVEAU
+        source='variant.label', read_only=True)
     lot_number = serializers.CharField(source='lot.lot_number', read_only=True)
     difference = serializers.ReadOnlyField()
 
@@ -787,7 +851,7 @@ class InventoryLineSerializer(serializers.ModelSerializer):
         model = InventoryLine
         fields = [
             'id', 'product', 'product_name', 'product_code',
-            'variant', 'variant_sku', 'variant_label',  # ✅ NOUVEAU
+            'variant', 'variant_sku', 'variant_label',
             'lot', 'lot_number',
             'expected_quantity', 'actual_quantity', 'difference',
             'expected_value', 'actual_value', 'value_difference',
@@ -865,8 +929,7 @@ class InventoryLineUpdateSerializer(serializers.ModelSerializer):
 # ============================================================
 class TransferItemSerializer(serializers.Serializer):
     product_id = serializers.IntegerField()
-    variant_id = serializers.IntegerField(
-        required=False, allow_null=True)  # ✅ NOUVEAU
+    variant_id = serializers.IntegerField(required=False, allow_null=True)
     quantity = serializers.IntegerField(min_value=1)
 
     def validate_product_id(self, value):
@@ -996,8 +1059,7 @@ class TransferResponseSerializer(serializers.Serializer):
 # ============================================================
 class ManualStockAddSerializer(serializers.Serializer):
     product_id = serializers.IntegerField()
-    variant_id = serializers.IntegerField(
-        required=False, allow_null=True)  # ✅ NOUVEAU
+    variant_id = serializers.IntegerField(required=False, allow_null=True)
     warehouse_id = serializers.IntegerField()
     quantity = serializers.IntegerField(min_value=1)
     lot_number = serializers.CharField(
@@ -1027,7 +1089,7 @@ class ManualStockAddSerializer(serializers.Serializer):
             raise serializers.ValidationError(
                 {"warehouse_id": "Entrepôt non trouvé"})
 
-        # ✅ NOUVEAU : cohérence variant ↔ product
+        # ✅ Cohérence variant ↔ product
         variant_id = data.get('variant_id')
         if variant_id:
             try:

@@ -1,26 +1,30 @@
 # apps/produits_stocks/views.py
 # ============================================================
 # VIEWS - Support complet des variantes
+# FIX : DELETE variante idempotent + fallback soft-delete
+# FIX : bypass du cache prefetch_related après delete()/update()
+#       → utilise ProductVariant.objects.filter(product_id=...) frais
 # ============================================================
+
+import uuid
+import datetime as dt
+from datetime import date, timedelta
+from decimal import Decimal
+
+from django.db import transaction, IntegrityError
+from django.db.models import Q, Sum, F, Count, Prefetch, ProtectedError
+from django.db.models.functions import Coalesce
+from django.utils import timezone
 
 from rest_framework import viewsets, status, permissions
 from rest_framework.decorators import action
 from rest_framework.response import Response
 from rest_framework.parsers import MultiPartParser, FormParser, JSONParser
-from django.db.models import Q, Sum, F, Count, Prefetch
-from django.utils import timezone
-from django.db import transaction
-from datetime import date, timedelta
-from decimal import Decimal
-import uuid
-import datetime as dt
-from django.db.models.functions import Coalesce
 
 from .models import (
     Category, UnitMeasure, Product, Warehouse, Lot, Stock,
     StockMovement, ExpiryAlert, Inventory, InventoryLine,
     Transfer, TransferItem,
-    # ✅ NOUVEAU
     ProductOption, ProductOptionValue, ProductVariant,
 )
 from .serializers import (
@@ -28,7 +32,6 @@ from .serializers import (
     UnitMeasureSerializer,
     ProductLiteSerializer, ProductListSerializer,
     ProductDetailSerializer, ProductWriteSerializer,
-    # ✅ NOUVEAU
     ProductOptionSerializer, ProductOptionValueSerializer,
     ProductVariantSerializer, ProductVariantWriteSerializer,
     WarehouseSerializer, WarehouseListSerializer,
@@ -49,6 +52,26 @@ from .pagination import (
     ProductPagination, StockPagination,
     MovementPagination, LotPagination, LargePagination
 )
+
+
+# ============================================================
+# HELPERS
+# ============================================================
+def _integrity_error_response(e):
+    """Réponse 400 standardisée pour IntegrityError."""
+    return Response(
+        {
+            "detail": "Doublon détecté en base (SKU, code-barres, "
+                      "ou autre contrainte d'unicité).",
+            "error": str(e),
+        },
+        status=status.HTTP_400_BAD_REQUEST,
+    )
+
+
+def _truthy(value):
+    """Accepte True / 'true' / 'True' / 1 / '1'."""
+    return value in (True, 'true', 'True', 1, '1')
 
 
 # ============================================================
@@ -86,10 +109,10 @@ class CategoryViewSet(viewsets.ModelViewSet):
         if active == 'true':
             queryset = queryset.filter(is_active=True)
         parent_id = self.request.query_params.get('parent')
-        if parent_id:
-            queryset = queryset.filter(parent_id=parent_id)
-        elif parent_id == 'null':
+        if parent_id == 'null':
             queryset = queryset.filter(parent__isnull=True)
+        elif parent_id:
+            queryset = queryset.filter(parent_id=parent_id)
         search = self.request.query_params.get('search')
         if search:
             queryset = queryset.filter(
@@ -111,7 +134,7 @@ class UnitMeasureViewSet(viewsets.ModelViewSet):
 
 
 # ============================================================
-# PRODUCT VIEWSET - avec variantes
+# PRODUCT VIEWSET
 # ============================================================
 class ProductViewSet(viewsets.ModelViewSet):
     queryset = Product.objects.all()
@@ -142,9 +165,7 @@ class ProductViewSet(viewsets.ModelViewSet):
                          .prefetch_related('option_values__option')),
             )
             .annotate(
-                current_stock_annotated=Sum(
-                    'stocks__quantity'  # ✅ MODIFIÉ : stocks (inclut variantes)
-                ),
+                current_stock_annotated=Sum('stocks__quantity'),
                 expired_lots_annotated=Count(
                     'lots', filter=Q(lots__status='expired'), distinct=True),
                 expiring_lots_annotated=Count(
@@ -177,8 +198,7 @@ class ProductViewSet(viewsets.ModelViewSet):
         is_featured = self.request.query_params.get('is_featured')
         if is_featured == 'true':
             queryset = queryset.filter(is_featured=True)
-        has_variants = self.request.query_params.get(
-            'has_variants')  # ✅ NOUVEAU
+        has_variants = self.request.query_params.get('has_variants')
         if has_variants == 'true':
             queryset = queryset.filter(has_variants=True)
         elif has_variants == 'false':
@@ -289,43 +309,238 @@ class ProductViewSet(viewsets.ModelViewSet):
         product = self.get_object()
         serializer = ProductVariantWriteSerializer(data=request.data)
         serializer.is_valid(raise_exception=True)
-        variant = serializer.save(product=product)
-        if not product.has_variants:
-            product.has_variants = True
-            product.save(update_fields=['has_variants'])
+        try:
+            with transaction.atomic():
+                # ✅ FIX : queryset frais (bypass cache prefetch_related)
+                if _truthy(request.data.get('is_default')):
+                    ProductVariant.objects.filter(
+                        product_id=product.id
+                    ).update(is_default=False)
+
+                variant = serializer.save(product=product)
+
+                # ✅ FIX : queryset frais pour tester le défaut
+                if not ProductVariant.objects.filter(
+                        product_id=product.id, is_default=True).exists():
+                    variant.is_default = True
+                    variant.save(update_fields=['is_default'])
+
+                if not product.has_variants:
+                    product.has_variants = True
+                    product.save(update_fields=['has_variants'])
+        except IntegrityError as e:
+            return _integrity_error_response(e)
+
         return Response(
             ProductVariantSerializer(
                 variant, context={'request': request}).data,
             status=status.HTTP_201_CREATED)
 
-    @action(detail=True, methods=['patch'], url_path=r'variants/(?P<variant_id>\d+)')
-    def update_variant(self, request, pk=None, variant_id=None):
-        """PATCH /products/{id}/variants/{variant_id}/"""
+    # ------------------------------------------------------------
+    # ✅ ACTION UNIFIÉE : GET / PATCH / PUT / DELETE sur une variante
+    # ------------------------------------------------------------
+    @action(detail=True, methods=['get', 'patch', 'put', 'delete'],
+            url_path=r'variants/(?P<variant_id>\d+)')
+    def variant_detail(self, request, pk=None, variant_id=None):
+        """
+        GET    /products/{id}/variants/{vid}/         → détail
+        PATCH  /products/{id}/variants/{vid}/         → update partiel
+        PUT    /products/{id}/variants/{vid}/         → update complet
+        DELETE /products/{id}/variants/{vid}/[?force=true] → suppression
+
+        ✅ DELETE est IDEMPOTENT : 204 même si déjà supprimé
+        ✅ Si PROTECT bloque → soft-delete automatique (is_active=False)
+        ✅ FIX : utilise des querysets FRAIS après delete/update
+                 pour éviter 'Save with update_fields did not affect any rows'
+        """
         product = self.get_object()
+
+        # ------------------------------------------------------
+        # DELETE idempotent
+        # ------------------------------------------------------
+        if request.method == 'DELETE':
+            try:
+                variant = product.variants.get(id=variant_id)
+            except ProductVariant.DoesNotExist:
+                # Déjà supprimée → succès idempotent
+                return Response(status=status.HTTP_204_NO_CONTENT)
+
+            force = _truthy(request.query_params.get('force'))
+
+            total_stock = variant.stocks.aggregate(
+                total=Sum('quantity'))['total'] or 0
+            has_active_lots = variant.lots.filter(
+                current_quantity__gt=0).exists()
+
+            if (total_stock > 0 or has_active_lots) and not force:
+                return Response({
+                    "error": "Cette variante possède du stock actif.",
+                    "detail": "Ajoutez ?force=true pour supprimer/soft-delete.",
+                    "stock": total_stock,
+                    "has_active_lots": has_active_lots,
+                }, status=status.HTTP_400_BAD_REQUEST)
+
+            was_default = variant.is_default
+            try:
+                with transaction.atomic():
+                    variant.delete()
+
+                    # ✅ FIX : querysets FRAIS pour éviter le cache prefetch
+                    if was_default:
+                        next_variant = (
+                            ProductVariant.objects
+                            .filter(product_id=product.id, is_active=True)
+                            .exclude(id=variant_id)
+                            .first()
+                        )
+                        if next_variant is None:
+                            next_variant = (
+                                ProductVariant.objects
+                                .filter(product_id=product.id)
+                                .exclude(id=variant_id)
+                                .first()
+                            )
+                        if next_variant is not None:
+                            next_variant.is_default = True
+                            next_variant.save(update_fields=['is_default'])
+
+                    # ✅ FIX : queryset FRAIS pour tester s'il reste des variantes
+                    if not ProductVariant.objects.filter(
+                            product_id=product.id).exists():
+                        product.has_variants = False
+                        product.save(update_fields=['has_variants'])
+
+                return Response(status=status.HTTP_204_NO_CONTENT)
+
+            except ProtectedError:
+                # Fallback : référencée par des documents historiques
+                variant.is_active = False
+                variant.is_default = False
+                variant.save(update_fields=['is_active', 'is_default'])
+                return Response({
+                    "detail": (
+                        "La variante est référencée par des documents "
+                        "(commandes, réceptions ou ventes). "
+                        "Elle a été DÉSACTIVÉE au lieu d'être supprimée, "
+                        "pour préserver l'historique."
+                    ),
+                    "soft_deleted": True,
+                    "is_active": False,
+                }, status=status.HTTP_200_OK)
+
+            except IntegrityError as e:
+                return _integrity_error_response(e)
+
+        # ------------------------------------------------------
+        # GET / PATCH / PUT
+        # ------------------------------------------------------
         try:
-            variant = product.variants.get(id=variant_id)
+            variant = product.variants.prefetch_related(
+                'option_values__option'
+            ).get(id=variant_id)
         except ProductVariant.DoesNotExist:
             return Response({"error": "Variante non trouvée"},
                             status=status.HTTP_404_NOT_FOUND)
+
+        if request.method == 'GET':
+            return Response(ProductVariantSerializer(
+                variant, context={'request': request}).data)
+
+        partial = (request.method == 'PATCH')
         serializer = ProductVariantWriteSerializer(
-            variant, data=request.data, partial=True)
+            variant, data=request.data, partial=partial)
         serializer.is_valid(raise_exception=True)
-        serializer.save()
+        try:
+            with transaction.atomic():
+                # ✅ FIX : queryset frais pour l'unicité is_default
+                if _truthy(request.data.get('is_default')):
+                    ProductVariant.objects.filter(
+                        product_id=product.id
+                    ).exclude(id=variant_id).update(is_default=False)
+                serializer.save()
+        except IntegrityError as e:
+            return _integrity_error_response(e)
+
+        variant.refresh_from_db()
         return Response(ProductVariantSerializer(
             variant, context={'request': request}).data)
 
-    @action(detail=True, methods=['delete'],
-            url_path=r'variants/(?P<variant_id>\d+)')
-    def delete_variant(self, request, pk=None, variant_id=None):
-        """DELETE /products/{id}/variants/{variant_id}/"""
+    # ------------------------------------------------------------
+    # Action : définir une variante comme défaut
+    # ------------------------------------------------------------
+    @action(detail=True, methods=['post'],
+            url_path=r'variants/(?P<variant_id>\d+)/set-default')
+    def set_variant_default(self, request, pk=None, variant_id=None):
+        """POST /products/{id}/variants/{variant_id}/set-default/"""
         product = self.get_object()
         try:
             variant = product.variants.get(id=variant_id)
         except ProductVariant.DoesNotExist:
             return Response({"error": "Variante non trouvée"},
                             status=status.HTTP_404_NOT_FOUND)
-        variant.delete()
-        return Response(status=status.HTTP_204_NO_CONTENT)
+        with transaction.atomic():
+            # ✅ FIX : queryset frais (bypass cache prefetch)
+            ProductVariant.objects.filter(
+                product_id=product.id
+            ).update(is_default=False)
+            variant.is_default = True
+            variant.save(update_fields=['is_default'])
+        return Response(ProductVariantSerializer(
+            variant, context={'request': request}).data)
+
+    # ------------------------------------------------------------
+    # Action : toggle actif/inactif
+    # ------------------------------------------------------------
+    @action(detail=True, methods=['post'],
+            url_path=r'variants/(?P<variant_id>\d+)/toggle-active')
+    def toggle_variant_active(self, request, pk=None, variant_id=None):
+        """POST /products/{id}/variants/{variant_id}/toggle-active/"""
+        product = self.get_object()
+        try:
+            variant = product.variants.get(id=variant_id)
+        except ProductVariant.DoesNotExist:
+            return Response({"error": "Variante non trouvée"},
+                            status=status.HTTP_404_NOT_FOUND)
+        variant.is_active = not variant.is_active
+        variant.save(update_fields=['is_active'])
+        return Response(ProductVariantSerializer(
+            variant, context={'request': request}).data)
+
+    # ------------------------------------------------------------
+    # Action : set option values
+    # ------------------------------------------------------------
+    @action(detail=True, methods=['post'],
+            url_path=r'variants/(?P<variant_id>\d+)/set-option-values')
+    def set_variant_option_values(self, request, pk=None, variant_id=None):
+        """
+        POST /products/{id}/variants/{variant_id}/set-option-values/
+        Body: { "option_value_ids": [1, 2, 3] }
+        """
+        product = self.get_object()
+        try:
+            variant = product.variants.get(id=variant_id)
+        except ProductVariant.DoesNotExist:
+            return Response({"error": "Variante non trouvée"},
+                            status=status.HTTP_404_NOT_FOUND)
+
+        value_ids = request.data.get('option_value_ids')
+        if not isinstance(value_ids, list):
+            return Response(
+                {"error": "option_value_ids doit être une liste."},
+                status=status.HTTP_400_BAD_REQUEST)
+
+        allowed = list(ProductOptionValue.objects.filter(
+            option__product=product, id__in=value_ids
+        ).values_list('id', flat=True))
+        if len(allowed) != len(set(value_ids)):
+            return Response(
+                {"error": "Certaines valeurs d'option n'appartiennent pas à ce produit."},
+                status=status.HTTP_400_BAD_REQUEST)
+
+        variant.option_values.set(allowed)
+        variant.refresh_from_db()
+        return Response(ProductVariantSerializer(
+            variant, context={'request': request}).data)
 
     @action(detail=True, methods=['get'])
     def options(self, request, pk=None):
@@ -337,10 +552,7 @@ class ProductViewSet(viewsets.ModelViewSet):
 
     @action(detail=True, methods=['post'], url_path='add-option')
     def add_option(self, request, pk=None):
-        """
-        POST /products/{id}/add-option/
-        Body: { "name": "Taille", "values": ["S", "M", "L"] }
-        """
+        """POST /products/{id}/add-option/"""
         product = self.get_object()
         name = request.data.get('name')
         values = request.data.get('values', [])
@@ -348,14 +560,17 @@ class ProductViewSet(viewsets.ModelViewSet):
             return Response({"error": "Le nom de l'option est requis."},
                             status=status.HTTP_400_BAD_REQUEST)
 
-        with transaction.atomic():
-            option, _ = ProductOption.objects.get_or_create(
-                product=product, name=name)
-            for i, val in enumerate(values):
-                ProductOptionValue.objects.get_or_create(
-                    option=option, value=val, defaults={'position': i})
-            product.has_variants = True
-            product.save(update_fields=['has_variants'])
+        try:
+            with transaction.atomic():
+                option, _ = ProductOption.objects.get_or_create(
+                    product=product, name=name)
+                for i, val in enumerate(values):
+                    ProductOptionValue.objects.get_or_create(
+                        option=option, value=val, defaults={'position': i})
+                product.has_variants = True
+                product.save(update_fields=['has_variants'])
+        except IntegrityError as e:
+            return _integrity_error_response(e)
 
         return Response(
             ProductOptionSerializer(option).data,
@@ -363,23 +578,7 @@ class ProductViewSet(viewsets.ModelViewSet):
 
     @action(detail=False, methods=['post'], url_path='create-with-variants')
     def create_with_variants(self, request):
-        """
-        POST /products/create-with-variants/
-        Body:
-        {
-          "product": { "code": "TSHIRT", "name": "T-Shirt", ... },
-          "options": [
-            {"name": "Taille", "values": ["S", "M", "L"]},
-            {"name": "Couleur", "values": ["Rouge", "Bleu"]}
-          ],
-          "variants": [
-            {"sku": "TSHIRT-S-ROUGE",
-             "option_values": ["S", "Rouge"],
-             "selling_price": "5000.00"},
-            ...
-          ]
-        }
-        """
+        """POST /products/create-with-variants/"""
         product_data = request.data.get('product')
         options_data = request.data.get('options', [])
         variants_data = request.data.get('variants', [])
@@ -388,47 +587,90 @@ class ProductViewSet(viewsets.ModelViewSet):
             return Response({"error": "Données produit requises."},
                             status=status.HTTP_400_BAD_REQUEST)
 
+        # Pré-validation des doublons payload
+        seen_skus = set()
+        seen_barcodes = set()
+        for idx, v in enumerate(variants_data):
+            sku = (v.get('sku') or '').strip()
+            if not sku:
+                return Response(
+                    {"error": f"Variante #{idx + 1} : le SKU est obligatoire."},
+                    status=status.HTTP_400_BAD_REQUEST)
+            if sku in seen_skus:
+                return Response(
+                    {"error": f"SKU en doublon dans le payload : {sku}"},
+                    status=status.HTTP_400_BAD_REQUEST)
+            seen_skus.add(sku)
+
+            bc = (v.get('barcode') or '').strip() or None
+            if bc:
+                if bc in seen_barcodes:
+                    return Response(
+                        {"error": f"Code-barres en doublon dans le payload : {bc}"},
+                        status=status.HTTP_400_BAD_REQUEST)
+                if ProductVariant.objects.filter(barcode=bc).exists():
+                    return Response(
+                        {"error": f"Code-barres déjà utilisé : {bc}"},
+                        status=status.HTTP_400_BAD_REQUEST)
+                seen_barcodes.add(bc)
+
         product_serializer = ProductWriteSerializer(
             data=product_data, context={'request': request})
         product_serializer.is_valid(raise_exception=True)
 
-        with transaction.atomic():
-            product = product_serializer.save(
-                created_by=request.user,
-                has_variants=bool(options_data or variants_data)
-            )
+        try:
+            with transaction.atomic():
+                product = product_serializer.save(
+                    created_by=request.user,
+                    has_variants=bool(options_data or variants_data)
+                )
 
-            # Créer les options et valeurs
-            value_map = {}  # (option_name, value) -> ProductOptionValue
-            for i, opt in enumerate(options_data):
-                option = ProductOption.objects.create(
-                    product=product, name=opt['name'], position=i)
-                for j, val in enumerate(opt.get('values', [])):
-                    pov = ProductOptionValue.objects.create(
-                        option=option, value=val, position=j)
-                    value_map[(opt['name'], val)] = pov
+                value_map = {}
+                for i, opt in enumerate(options_data):
+                    option = ProductOption.objects.create(
+                        product=product, name=opt['name'], position=i)
+                    for j, val in enumerate(opt.get('values', [])):
+                        pov = ProductOptionValue.objects.create(
+                            option=option, value=val, position=j)
+                        value_map[(opt['name'], val)] = pov
 
-            # Créer les variantes
-            created_variants = []
-            for v in variants_data:
-                v_serializer = ProductVariantWriteSerializer(data={
-                    'sku': v['sku'],
-                    'barcode': v.get('barcode'),
-                    'purchase_price': v.get('purchase_price'),
-                    'selling_price': v.get('selling_price'),
-                    'wholesale_price': v.get('wholesale_price'),
-                    'promo_price': v.get('promo_price'),
-                    'is_default': v.get('is_default', False),
-                })
-                v_serializer.is_valid(raise_exception=True)
-                variant = v_serializer.save(product=product)
+                created_variants = []
+                for v in variants_data:
+                    v_serializer = ProductVariantWriteSerializer(data={
+                        'sku': v['sku'],
+                        'barcode': v.get('barcode'),
+                        'purchase_price': v.get('purchase_price'),
+                        'selling_price': v.get('selling_price'),
+                        'wholesale_price': v.get('wholesale_price'),
+                        'promo_price': v.get('promo_price'),
+                        'is_default': v.get('is_default', False),
+                    })
+                    v_serializer.is_valid(raise_exception=True)
+                    variant = v_serializer.save(product=product)
 
-                # Lier les valeurs d'options (match par valeur)
-                for combo in v.get('option_values', []):
-                    for (opt_name, val), pov in value_map.items():
-                        if val == combo:
+                    for opt_idx, combo_val in enumerate(v.get('option_values', [])):
+                        if opt_idx >= len(options_data):
+                            continue
+                        opt_name = options_data[opt_idx]['name']
+                        pov = value_map.get((opt_name, combo_val))
+                        if pov:
                             variant.option_values.add(pov)
-                created_variants.append(variant)
+
+                    created_variants.append(variant)
+
+                # Un seul défaut
+                if created_variants:
+                    defaults = [v for v in created_variants if v.is_default]
+                    if len(defaults) > 1:
+                        for v in defaults[1:]:
+                            v.is_default = False
+                            v.save(update_fields=['is_default'])
+                    elif not defaults:
+                        created_variants[0].is_default = True
+                        created_variants[0].save(update_fields=['is_default'])
+
+        except IntegrityError as e:
+            return _integrity_error_response(e)
 
         return Response({
             'product_id': product.id,
@@ -438,7 +680,7 @@ class ProductViewSet(viewsets.ModelViewSet):
         }, status=status.HTTP_201_CREATED)
 
     # ------------------------------------------------------------
-    # ACTIONS : AJOUT DE STOCK (avec variantes)
+    # ACTIONS : AJOUT DE STOCK
     # ------------------------------------------------------------
     @action(detail=False, methods=['post'],
             permission_classes=[permissions.IsAuthenticated, IsGestionnaire])
@@ -461,7 +703,6 @@ class ProductViewSet(viewsets.ModelViewSet):
                 lot_number = data.get('lot_number')
                 batch_number = data.get('batch_number', '')
 
-                # ✅ NOUVEAU : inclure variant dans la recherche du lot
                 lookup = {
                     'product': product,
                     'warehouse': warehouse,
@@ -502,14 +743,14 @@ class ProductViewSet(viewsets.ModelViewSet):
                 stock, _ = Stock.objects.get_or_create(
                     product=product,
                     warehouse=warehouse,
-                    variant=variant,  # ✅ NOUVEAU
+                    variant=variant,
                 )
                 stock.update_quantity()
 
                 movement = StockMovement.objects.create(
                     product=product,
                     lot=lot,
-                    variant=variant,  # ✅ NOUVEAU
+                    variant=variant,
                     to_warehouse=warehouse,
                     movement_type='purchase_in',
                     quantity=data['quantity'],
@@ -555,6 +796,8 @@ class ProductViewSet(viewsets.ModelViewSet):
         except ProductVariant.DoesNotExist:
             return Response({"error": "Variante non trouvée"},
                             status=status.HTTP_404_NOT_FOUND)
+        except IntegrityError as e:
+            return _integrity_error_response(e)
         except Exception as e:
             return Response({"error": str(e)},
                             status=status.HTTP_500_INTERNAL_SERVER_ERROR)
@@ -565,7 +808,7 @@ class ProductViewSet(viewsets.ModelViewSet):
         product = self.get_object()
         warehouse_id = request.data.get('warehouse_id')
         quantity = request.data.get('quantity')
-        variant_id = request.data.get('variant_id')  # ✅ NOUVEAU
+        variant_id = request.data.get('variant_id')
         lot_number = request.data.get('lot_number')
         expiry_date = request.data.get('expiry_date')
         notes = request.data.get('notes', '')
@@ -586,7 +829,6 @@ class ProductViewSet(viewsets.ModelViewSet):
             return Response({"error": "Entrepôt non trouvé"},
                             status=status.HTTP_404_NOT_FOUND)
 
-        # ✅ NOUVEAU : gestion variante
         variant = None
         if variant_id:
             try:
@@ -600,60 +842,64 @@ class ProductViewSet(viewsets.ModelViewSet):
                 {"error": "Ce produit a des variantes, variant_id est requis."},
                 status=status.HTTP_400_BAD_REQUEST)
 
-        with transaction.atomic():
-            if not lot_number:
-                suffix = f"-{variant_id}" if variant_id else f"-{product.id}"
-                lot_number = (
-                    f"MAN-{timezone.now().strftime('%Y%m%d%H%M%S')}{suffix}")
+        try:
+            with transaction.atomic():
+                if not lot_number:
+                    suffix = f"-{variant_id}" if variant_id else f"-{product.id}"
+                    lot_number = (
+                        f"MAN-{timezone.now().strftime('%Y%m%d%H%M%S')}{suffix}")
 
-            lot = Lot.objects.create(
-                product=product,
-                warehouse=warehouse,
-                variant=variant,  # ✅ NOUVEAU
-                lot_number=lot_number,
-                initial_quantity=quantity,
-                current_quantity=quantity,
-                unit=product.unit,
-                expiry_date=expiry_date if expiry_date else None,
-                purchase_price=(variant.effective_purchase_price if variant
-                                else product.purchase_price),
-                selling_price=(variant.effective_selling_price if variant
-                               else product.selling_price),
-                notes=notes,
-                status='good',
-                created_by=request.user)
+                lot = Lot.objects.create(
+                    product=product,
+                    warehouse=warehouse,
+                    variant=variant,
+                    lot_number=lot_number,
+                    initial_quantity=quantity,
+                    current_quantity=quantity,
+                    unit=product.unit,
+                    expiry_date=expiry_date if expiry_date else None,
+                    purchase_price=(variant.effective_purchase_price if variant
+                                    else product.purchase_price),
+                    selling_price=(variant.effective_selling_price if variant
+                                   else product.selling_price),
+                    notes=notes,
+                    status='good',
+                    created_by=request.user)
 
-            stock, _ = Stock.objects.get_or_create(
-                product=product, warehouse=warehouse, variant=variant)
-            stock.update_quantity()
+                stock, _ = Stock.objects.get_or_create(
+                    product=product, warehouse=warehouse, variant=variant)
+                stock.update_quantity()
 
-            StockMovement.objects.create(
-                product=product,
-                lot=lot,
-                variant=variant,  # ✅ NOUVEAU
-                to_warehouse=warehouse,
-                movement_type='purchase_in',
-                quantity=quantity,
-                reason='Ajout manuel de stock',
-                notes=notes,
-                reference_type='manual_add',
-                created_by=request.user)
+                StockMovement.objects.create(
+                    product=product,
+                    lot=lot,
+                    variant=variant,
+                    to_warehouse=warehouse,
+                    movement_type='purchase_in',
+                    quantity=quantity,
+                    reason='Ajout manuel de stock',
+                    notes=notes,
+                    reference_type='manual_add',
+                    created_by=request.user)
 
-            product.update_status()
+                product.update_status()
 
-            return Response({
-                'success': True,
-                'message': f"{quantity} unités ajoutées au stock de {product.name}",
-                'lot': {
-                    'id': lot.id,
-                    'lot_number': lot.lot_number,
-                    'current_quantity': lot.current_quantity,
-                },
-                'stock': {
-                    'quantity': stock.quantity,
-                    'available_quantity': stock.available_quantity,
-                }
-            }, status=status.HTTP_201_CREATED)
+        except IntegrityError as e:
+            return _integrity_error_response(e)
+
+        return Response({
+            'success': True,
+            'message': f"{quantity} unités ajoutées au stock de {product.name}",
+            'lot': {
+                'id': lot.id,
+                'lot_number': lot.lot_number,
+                'current_quantity': lot.current_quantity,
+            },
+            'stock': {
+                'quantity': stock.quantity,
+                'available_quantity': stock.available_quantity,
+            }
+        }, status=status.HTTP_201_CREATED)
 
 
 # ============================================================
@@ -724,7 +970,7 @@ class LotViewSet(viewsets.ModelViewSet):
         product_id = self.request.query_params.get('product')
         if product_id:
             queryset = queryset.filter(product_id=product_id)
-        variant_id = self.request.query_params.get('variant')  # ✅ NOUVEAU
+        variant_id = self.request.query_params.get('variant')
         if variant_id:
             queryset = queryset.filter(variant_id=variant_id)
         warehouse_id = self.request.query_params.get('warehouse')
@@ -786,7 +1032,7 @@ class LotViewSet(viewsets.ModelViewSet):
             StockMovement.objects.create(
                 product=lot.product,
                 lot=lot,
-                variant=lot.variant,  # ✅ NOUVEAU
+                variant=lot.variant,
                 from_warehouse=lot.warehouse,
                 movement_type='sale_out',
                 quantity=quantity,
@@ -815,8 +1061,6 @@ class LotViewSet(viewsets.ModelViewSet):
 # ============================================================
 # STOCK VIEWSET
 # ============================================================
-# apps/produits_stocks/views.py
-
 class StockViewSet(viewsets.ModelViewSet):
     queryset = Stock.objects.all()
     permission_classes = [permissions.IsAuthenticated]
@@ -838,50 +1082,33 @@ class StockViewSet(viewsets.ModelViewSet):
             .order_by('product__name', 'variant__sku')
         )
 
-        # ✅ Filtre par produit
         product_id = self.request.query_params.get('product')
         if product_id:
             queryset = queryset.filter(product_id=product_id)
-
-        # ✅ Filtre par variante (ID précis)
         variant_id = self.request.query_params.get('variant')
         if variant_id:
             queryset = queryset.filter(variant_id=variant_id)
-
-        # ✅ Filtre par SKU de variante
         variant_sku = self.request.query_params.get('variant_sku')
         if variant_sku:
             queryset = queryset.filter(variant__sku__iexact=variant_sku)
-
-        # ✅ Filtre "avec / sans variantes"
         has_variant = self.request.query_params.get('has_variant')
         if has_variant == 'true':
             queryset = queryset.filter(variant__isnull=False)
         elif has_variant == 'false':
             queryset = queryset.filter(variant__isnull=True)
-
-        # ✅ Filtre par entrepôt
         warehouse_id = self.request.query_params.get('warehouse')
         if warehouse_id:
             queryset = queryset.filter(warehouse_id=warehouse_id)
-
-        # ✅ Filtre stock faible
         if self.request.query_params.get('low_stock') == 'true':
             queryset = queryset.annotate(
                 min_calc=Coalesce('min_stock_override', 'product__min_stock')
             ).filter(quantity__lte=F('min_calc'), quantity__gt=0)
-
-        # ✅ Filtre rupture
         if self.request.query_params.get('out_of_stock') == 'true':
             queryset = queryset.filter(quantity=0)
-
-        # ✅ Filtre stock excessif
         if self.request.query_params.get('over_stock') == 'true':
             queryset = queryset.annotate(
                 max_calc=Coalesce('max_stock_override', 'product__max_stock')
             ).filter(quantity__gte=F('max_calc'), max_calc__gt=0)
-
-        # ✅ Recherche (produit + code + SKU + label variante)
         search = self.request.query_params.get('search')
         if search:
             queryset = queryset.filter(
@@ -895,11 +1122,10 @@ class StockViewSet(viewsets.ModelViewSet):
 
         return queryset
 
+
 # ============================================================
 # STOCK MOVEMENT VIEWSET
 # ============================================================
-
-
 class StockMovementViewSet(viewsets.ReadOnlyModelViewSet):
     queryset = StockMovement.objects.all()
     serializer_class = StockMovementSerializer
@@ -918,7 +1144,7 @@ class StockMovementViewSet(viewsets.ReadOnlyModelViewSet):
         product_id = self.request.query_params.get('product')
         if product_id:
             queryset = queryset.filter(product_id=product_id)
-        variant_id = self.request.query_params.get('variant')  # ✅ NOUVEAU
+        variant_id = self.request.query_params.get('variant')
         if variant_id:
             queryset = queryset.filter(variant_id=variant_id)
         lot_id = self.request.query_params.get('lot')
@@ -1128,8 +1354,9 @@ class InventoryLineViewSet(viewsets.ModelViewSet):
             return Response({"error": "Cette ligne a déjà été ajustée"},
                             status=status.HTTP_400_BAD_REQUEST)
         if line.actual_quantity is None:
-            return Response({"error": "Veuillez saisir la quantité réelle avant d'ajuster"},
-                            status=status.HTTP_400_BAD_REQUEST)
+            return Response(
+                {"error": "Veuillez saisir la quantité réelle avant d'ajuster"},
+                status=status.HTTP_400_BAD_REQUEST)
         try:
             with transaction.atomic():
                 line.apply_adjustment(request.user)
@@ -1184,7 +1411,6 @@ class InventoryViewSet(viewsets.ModelViewSet):
 
         stocks_qs = Stock.objects.filter(
             warehouse=inventory.warehouse).select_related('variant')
-        # Map (product_id, variant_id) -> stock
         stocks_map = {(s.product_id, s.variant_id): s for s in stocks_qs}
 
         lines_to_create = []
@@ -1265,140 +1491,143 @@ class TransferViewSet(viewsets.ViewSet):
             from_warehouse = Warehouse.objects.get(id=from_warehouse_id)
             to_warehouse = Warehouse.objects.get(id=to_warehouse_id)
         except Warehouse.DoesNotExist:
-            return Response({"error": "Entrepôt source ou destination introuvable."},
-                            status=status.HTTP_404_NOT_FOUND)
+            return Response(
+                {"error": "Entrepôt source ou destination introuvable."},
+                status=status.HTTP_404_NOT_FOUND)
 
         movements_created = []
         reference_number = (
             f"TRANSF-{timezone.now().strftime('%Y%m%d%H%M%S')}")
 
-        with transaction.atomic():
-            transfer = Transfer.objects.create(
-                from_warehouse=from_warehouse,
-                to_warehouse=to_warehouse,
-                reference_number=reference_number,
-                status='completed',
-                reason=reason, notes=notes,
-                created_by=request.user,
-                validated_at=timezone.now(),
-                validated_by=request.user)
+        try:
+            with transaction.atomic():
+                transfer = Transfer.objects.create(
+                    from_warehouse=from_warehouse,
+                    to_warehouse=to_warehouse,
+                    reference_number=reference_number,
+                    status='completed',
+                    reason=reason, notes=notes,
+                    created_by=request.user,
+                    validated_at=timezone.now(),
+                    validated_by=request.user)
 
-            for item in items:
-                product_id = item['product_id']
-                variant_id = item.get('variant_id')
-                quantity = item['quantity']
+                for item in items:
+                    product_id = item['product_id']
+                    variant_id = item.get('variant_id')
+                    quantity = item['quantity']
 
-                try:
-                    product = Product.objects.get(id=product_id)
-                except Product.DoesNotExist:
-                    return Response(
-                        {"error": f"Produit {product_id} introuvable."},
-                        status=status.HTTP_404_NOT_FOUND)
-
-                variant = None
-                if variant_id:
                     try:
-                        variant = ProductVariant.objects.get(
-                            id=variant_id, product=product)
-                    except ProductVariant.DoesNotExist:
-                        return Response(
-                            {"error": f"Variante {variant_id} introuvable."},
-                            status=status.HTTP_404_NOT_FOUND)
+                        product = Product.objects.get(id=product_id)
+                    except Product.DoesNotExist:
+                        raise ValueError(
+                            f"Produit {product_id} introuvable.")
 
-                # Récupérer stock source
-                qs = Stock.objects.filter(
-                    product=product, warehouse=from_warehouse)
-                if variant:
-                    qs = qs.filter(variant=variant)
-                else:
-                    qs = qs.filter(variant__isnull=True)
-                try:
-                    stock_source = qs.get()
-                except Stock.DoesNotExist:
-                    return Response(
-                        {"error": f"Pas de stock source pour {product.name}."},
-                        status=status.HTTP_400_BAD_REQUEST)
+                    variant = None
+                    if variant_id:
+                        try:
+                            variant = ProductVariant.objects.get(
+                                id=variant_id, product=product)
+                        except ProductVariant.DoesNotExist:
+                            raise ValueError(
+                                f"Variante {variant_id} introuvable.")
 
-                success, lots_used = stock_source.consume_stock(quantity)
-                if not success:
-                    return Response(
-                        {"error": f"Impossible de consommer le stock pour {product.name}."},
-                        status=status.HTTP_400_BAD_REQUEST)
+                    qs = Stock.objects.filter(
+                        product=product, warehouse=from_warehouse)
+                    if variant:
+                        qs = qs.filter(variant=variant)
+                    else:
+                        qs = qs.filter(variant__isnull=True)
+                    try:
+                        stock_source = qs.get()
+                    except Stock.DoesNotExist:
+                        raise ValueError(
+                            f"Pas de stock source pour {product.name}.")
 
-                for lot_data in lots_used:
-                    lot = lot_data['lot']
-                    qty = lot_data['quantity']
+                    success, lots_used = stock_source.consume_stock(quantity)
+                    if not success:
+                        raise ValueError(
+                            f"Impossible de consommer le stock pour {product.name}.")
 
-                    StockMovement.objects.create(
-                        product=product,
-                        lot=lot,
-                        variant=variant,
-                        from_warehouse=from_warehouse,
-                        to_warehouse=to_warehouse,
-                        movement_type='transfer_out',
-                        quantity=qty,
-                        reason=reason, notes=notes,
-                        created_by=request.user,
-                        reference_number=reference_number)
+                    for lot_data in lots_used:
+                        lot = lot_data['lot']
+                        qty = lot_data['quantity']
 
-                    unique_suffix = uuid.uuid4().hex[:8]
-                    new_lot_number = f"{lot.lot_number}-TRANSF-{unique_suffix}"
+                        StockMovement.objects.create(
+                            product=product,
+                            lot=lot,
+                            variant=variant,
+                            from_warehouse=from_warehouse,
+                            to_warehouse=to_warehouse,
+                            movement_type='transfer_out',
+                            quantity=qty,
+                            reason=reason, notes=notes,
+                            created_by=request.user,
+                            reference_number=reference_number)
 
-                    new_lot = Lot.objects.create(
-                        product=product,
-                        warehouse=to_warehouse,
-                        variant=variant,
-                        lot_number=new_lot_number,
-                        batch_number=lot.batch_number,
-                        barcode=lot.barcode,
-                        initial_quantity=qty,
-                        current_quantity=qty,
-                        reserved_quantity=0,
-                        unit=lot.unit,
-                        manufacturing_date=lot.manufacturing_date,
-                        expiry_date=lot.expiry_date,
-                        purchase_price=lot.purchase_price,
-                        selling_price=lot.selling_price,
-                        status='good',
-                        created_by=request.user,
-                        notes=f"Transfert depuis {from_warehouse.name} - {notes}")
+                        unique_suffix = uuid.uuid4().hex[:8]
+                        new_lot_number = (
+                            f"{lot.lot_number}-TRANSF-{unique_suffix}")
 
-                    StockMovement.objects.create(
-                        product=product,
-                        lot=new_lot,
-                        variant=variant,
-                        from_warehouse=from_warehouse,
-                        to_warehouse=to_warehouse,
-                        movement_type='transfer_in',
-                        quantity=qty,
-                        reason=reason, notes=notes,
-                        created_by=request.user,
-                        reference_number=reference_number)
+                        new_lot = Lot.objects.create(
+                            product=product,
+                            warehouse=to_warehouse,
+                            variant=variant,
+                            lot_number=new_lot_number,
+                            batch_number=lot.batch_number,
+                            barcode=None,
+                            initial_quantity=qty,
+                            current_quantity=qty,
+                            reserved_quantity=0,
+                            unit=lot.unit,
+                            manufacturing_date=lot.manufacturing_date,
+                            expiry_date=lot.expiry_date,
+                            purchase_price=lot.purchase_price,
+                            selling_price=lot.selling_price,
+                            status='good',
+                            created_by=request.user,
+                            notes=f"Transfert depuis {from_warehouse.name} - {notes}")
 
-                    TransferItem.objects.create(
-                        transfer=transfer,
-                        product=product,
-                        variant=variant,
-                        quantity=qty,
-                        source_lot=lot,
-                        destination_lot=new_lot)
+                        StockMovement.objects.create(
+                            product=product,
+                            lot=new_lot,
+                            variant=variant,
+                            from_warehouse=from_warehouse,
+                            to_warehouse=to_warehouse,
+                            movement_type='transfer_in',
+                            quantity=qty,
+                            reason=reason, notes=notes,
+                            created_by=request.user,
+                            reference_number=reference_number)
 
-                stock_source.update_quantity()
-                stock_dest, _ = Stock.objects.get_or_create(
-                    product=product, warehouse=to_warehouse,
-                    variant=variant)
-                stock_dest.update_quantity()
+                        TransferItem.objects.create(
+                            transfer=transfer,
+                            product=product,
+                            variant=variant,
+                            quantity=qty,
+                            source_lot=lot,
+                            destination_lot=new_lot)
 
-                movements_created.append({
-                    "product": product.name,
-                    "variant": variant.sku if variant else None,
-                    "quantity": quantity,
-                    "from_warehouse": from_warehouse.name,
-                    "to_warehouse": to_warehouse.name,
-                    "lots_used": [
-                        {"lot": l['lot'].lot_number, "qty": l['quantity']}
-                        for l in lots_used]
-                })
+                    stock_source.update_quantity()
+                    stock_dest, _ = Stock.objects.get_or_create(
+                        product=product, warehouse=to_warehouse,
+                        variant=variant)
+                    stock_dest.update_quantity()
+
+                    movements_created.append({
+                        "product": product.name,
+                        "variant": variant.sku if variant else None,
+                        "quantity": quantity,
+                        "from_warehouse": from_warehouse.name,
+                        "to_warehouse": to_warehouse.name,
+                        "lots_used": [
+                            {"lot": l['lot'].lot_number, "qty": l['quantity']}
+                            for l in lots_used]
+                    })
+        except ValueError as e:
+            return Response({"error": str(e)},
+                            status=status.HTTP_400_BAD_REQUEST)
+        except IntegrityError as e:
+            return _integrity_error_response(e)
 
         return Response({
             "message": "Transfert effectué avec succès",
