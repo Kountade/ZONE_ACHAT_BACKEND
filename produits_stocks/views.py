@@ -1,9 +1,11 @@
 # apps/produits_stocks/views.py
 # ============================================================
 # VIEWS - Support complet des variantes
-# FIX : DELETE variante idempotent + fallback soft-delete
-# FIX : bypass du cache prefetch_related après delete()/update()
-#       → utilise ProductVariant.objects.filter(product_id=...) frais
+# ✅ FIX CRITIQUE : Subquery pour les annotations agrégées
+#    (évite le produit cartésien stocks × lots qui faisait
+#     que current_stock_annotated était multiplié par
+#     le nombre de lots → 20+20 affiché comme 80)
+# ✅ DELETE variante idempotent + fallback soft-delete
 # ============================================================
 
 import uuid
@@ -12,7 +14,10 @@ from datetime import date, timedelta
 from decimal import Decimal
 
 from django.db import transaction, IntegrityError
-from django.db.models import Q, Sum, F, Count, Prefetch, ProtectedError
+from django.db.models import (
+    Q, Sum, F, Count, Prefetch, ProtectedError,
+    OuterRef, Subquery,  # ✅ AJOUT pour Subquery
+)
 from django.db.models.functions import Coalesce
 from django.utils import timezone
 
@@ -72,6 +77,31 @@ def _integrity_error_response(e):
 def _truthy(value):
     """Accepte True / 'true' / 'True' / 1 / '1'."""
     return value in (True, 'true', 'True', 1, '1')
+
+
+def _stock_total_subquery():
+    """
+    Subquery : somme des stocks d'un produit (toutes variantes confondues).
+    ✅ Évite le produit cartésien avec les JOIN sur `lots`.
+    """
+    return (
+        Stock.objects
+        .filter(product=OuterRef('pk'))
+        .values('product')
+        .annotate(total=Sum('quantity'))
+        .values('total')
+    )
+
+
+def _lots_count_subquery(status_value):
+    """Subquery : nombre de lots d'un produit ayant un statut donné."""
+    return (
+        Lot.objects
+        .filter(product=OuterRef('pk'), status=status_value)
+        .values('product')
+        .annotate(c=Count('id'))
+        .values('c')
+    )
 
 
 # ============================================================
@@ -155,6 +185,8 @@ class ProductViewSet(viewsets.ModelViewSet):
         return context
 
     def get_queryset(self):
+        # ✅ FIX CRITIQUE : Subqueries au lieu de Sum/Count conjoints
+        #    pour éviter le produit cartésien stocks × lots
         queryset = (
             Product.objects
             .select_related('category', 'unit', 'created_by')
@@ -165,11 +197,12 @@ class ProductViewSet(viewsets.ModelViewSet):
                          .prefetch_related('option_values__option')),
             )
             .annotate(
-                current_stock_annotated=Sum('stocks__quantity'),
-                expired_lots_annotated=Count(
-                    'lots', filter=Q(lots__status='expired'), distinct=True),
-                expiring_lots_annotated=Count(
-                    'lots', filter=Q(lots__status='expiring'), distinct=True),
+                current_stock_annotated=Coalesce(
+                    Subquery(_stock_total_subquery()), 0),
+                expired_lots_annotated=Coalesce(
+                    Subquery(_lots_count_subquery('expired')), 0),
+                expiring_lots_annotated=Coalesce(
+                    Subquery(_lots_count_subquery('expiring')), 0),
             )
             .order_by('name')
         )
@@ -273,13 +306,15 @@ class ProductViewSet(viewsets.ModelViewSet):
 
     @action(detail=False, methods=['get'])
     def low_stock_list(self, request):
+        # ✅ FIX : Subquery + Coalesce pour éviter les NULL
         products = (Product.objects
                     .filter(min_stock__gt=0)
                     .select_related('category', 'unit')
-                    .annotate(current_stock_annotated=Sum('stocks__quantity'))
-                    .filter(
-                        current_stock_annotated__lte=F('min_stock'),
-                        current_stock_annotated__isnull=False))
+                    .annotate(
+                        current_stock_annotated=Coalesce(
+                            Subquery(_stock_total_subquery()), 0)
+                    )
+                    .filter(current_stock_annotated__lte=F('min_stock')))
         result = []
         for product in products:
             current_stock = product.current_stock_annotated or 0
@@ -311,7 +346,6 @@ class ProductViewSet(viewsets.ModelViewSet):
         serializer.is_valid(raise_exception=True)
         try:
             with transaction.atomic():
-                # ✅ FIX : queryset frais (bypass cache prefetch_related)
                 if _truthy(request.data.get('is_default')):
                     ProductVariant.objects.filter(
                         product_id=product.id
@@ -319,7 +353,6 @@ class ProductViewSet(viewsets.ModelViewSet):
 
                 variant = serializer.save(product=product)
 
-                # ✅ FIX : queryset frais pour tester le défaut
                 if not ProductVariant.objects.filter(
                         product_id=product.id, is_default=True).exists():
                     variant.is_default = True
@@ -336,22 +369,14 @@ class ProductViewSet(viewsets.ModelViewSet):
                 variant, context={'request': request}).data,
             status=status.HTTP_201_CREATED)
 
-    # ------------------------------------------------------------
-    # ✅ ACTION UNIFIÉE : GET / PATCH / PUT / DELETE sur une variante
-    # ------------------------------------------------------------
     @action(detail=True, methods=['get', 'patch', 'put', 'delete'],
             url_path=r'variants/(?P<variant_id>\d+)')
     def variant_detail(self, request, pk=None, variant_id=None):
         """
-        GET    /products/{id}/variants/{vid}/         → détail
-        PATCH  /products/{id}/variants/{vid}/         → update partiel
-        PUT    /products/{id}/variants/{vid}/         → update complet
-        DELETE /products/{id}/variants/{vid}/[?force=true] → suppression
-
-        ✅ DELETE est IDEMPOTENT : 204 même si déjà supprimé
-        ✅ Si PROTECT bloque → soft-delete automatique (is_active=False)
-        ✅ FIX : utilise des querysets FRAIS après delete/update
-                 pour éviter 'Save with update_fields did not affect any rows'
+        GET    /products/{id}/variants/{vid}/
+        PATCH  /products/{id}/variants/{vid}/
+        PUT    /products/{id}/variants/{vid}/
+        DELETE /products/{id}/variants/{vid}/[?force=true]
         """
         product = self.get_object()
 
@@ -362,7 +387,6 @@ class ProductViewSet(viewsets.ModelViewSet):
             try:
                 variant = product.variants.get(id=variant_id)
             except ProductVariant.DoesNotExist:
-                # Déjà supprimée → succès idempotent
                 return Response(status=status.HTTP_204_NO_CONTENT)
 
             force = _truthy(request.query_params.get('force'))
@@ -385,7 +409,6 @@ class ProductViewSet(viewsets.ModelViewSet):
                 with transaction.atomic():
                     variant.delete()
 
-                    # ✅ FIX : querysets FRAIS pour éviter le cache prefetch
                     if was_default:
                         next_variant = (
                             ProductVariant.objects
@@ -404,7 +427,6 @@ class ProductViewSet(viewsets.ModelViewSet):
                             next_variant.is_default = True
                             next_variant.save(update_fields=['is_default'])
 
-                    # ✅ FIX : queryset FRAIS pour tester s'il reste des variantes
                     if not ProductVariant.objects.filter(
                             product_id=product.id).exists():
                         product.has_variants = False
@@ -413,7 +435,6 @@ class ProductViewSet(viewsets.ModelViewSet):
                 return Response(status=status.HTTP_204_NO_CONTENT)
 
             except ProtectedError:
-                # Fallback : référencée par des documents historiques
                 variant.is_active = False
                 variant.is_default = False
                 variant.save(update_fields=['is_active', 'is_default'])
@@ -452,7 +473,6 @@ class ProductViewSet(viewsets.ModelViewSet):
         serializer.is_valid(raise_exception=True)
         try:
             with transaction.atomic():
-                # ✅ FIX : queryset frais pour l'unicité is_default
                 if _truthy(request.data.get('is_default')):
                     ProductVariant.objects.filter(
                         product_id=product.id
@@ -465,9 +485,6 @@ class ProductViewSet(viewsets.ModelViewSet):
         return Response(ProductVariantSerializer(
             variant, context={'request': request}).data)
 
-    # ------------------------------------------------------------
-    # Action : définir une variante comme défaut
-    # ------------------------------------------------------------
     @action(detail=True, methods=['post'],
             url_path=r'variants/(?P<variant_id>\d+)/set-default')
     def set_variant_default(self, request, pk=None, variant_id=None):
@@ -479,7 +496,6 @@ class ProductViewSet(viewsets.ModelViewSet):
             return Response({"error": "Variante non trouvée"},
                             status=status.HTTP_404_NOT_FOUND)
         with transaction.atomic():
-            # ✅ FIX : queryset frais (bypass cache prefetch)
             ProductVariant.objects.filter(
                 product_id=product.id
             ).update(is_default=False)
@@ -488,9 +504,6 @@ class ProductViewSet(viewsets.ModelViewSet):
         return Response(ProductVariantSerializer(
             variant, context={'request': request}).data)
 
-    # ------------------------------------------------------------
-    # Action : toggle actif/inactif
-    # ------------------------------------------------------------
     @action(detail=True, methods=['post'],
             url_path=r'variants/(?P<variant_id>\d+)/toggle-active')
     def toggle_variant_active(self, request, pk=None, variant_id=None):
@@ -506,9 +519,6 @@ class ProductViewSet(viewsets.ModelViewSet):
         return Response(ProductVariantSerializer(
             variant, context={'request': request}).data)
 
-    # ------------------------------------------------------------
-    # Action : set option values
-    # ------------------------------------------------------------
     @action(detail=True, methods=['post'],
             url_path=r'variants/(?P<variant_id>\d+)/set-option-values')
     def set_variant_option_values(self, request, pk=None, variant_id=None):
@@ -587,7 +597,6 @@ class ProductViewSet(viewsets.ModelViewSet):
             return Response({"error": "Données produit requises."},
                             status=status.HTTP_400_BAD_REQUEST)
 
-        # Pré-validation des doublons payload
         seen_skus = set()
         seen_barcodes = set()
         for idx, v in enumerate(variants_data):
@@ -658,7 +667,6 @@ class ProductViewSet(viewsets.ModelViewSet):
 
                     created_variants.append(variant)
 
-                # Un seul défaut
                 if created_variants:
                     defaults = [v for v in created_variants if v.is_default]
                     if len(defaults) > 1:
@@ -1189,185 +1197,78 @@ class StockMovementViewSet(viewsets.ReadOnlyModelViewSet):
                 Q(product__code__icontains=search) |
                 Q(variant__sku__icontains=search) |
                 Q(lot__lot_number__icontains=search) |
-                Q(lot__batch_number__icontains=search) |
-                Q(reference_number__icontains=search) |
-                Q(reason__icontains=search) |
-                Q(notes__icontains=search) |
-                Q(created_by__first_name__icontains=search) |
-                Q(created_by__last_name__icontains=search))
+                Q(reference_number__icontains=search)
+            )
         return queryset
 
-    @action(detail=False, methods=['get'])
-    def stats(self, request):
-        queryset = self.get_queryset()
-        total = queryset.count()
-        by_type = dict(
-            queryset.values('movement_type')
-            .annotate(count=Count('id'))
-            .values_list('movement_type', 'count'))
-
-        entrees_types = ['purchase_in', 'transfer_in',
-                         'return_in', 'adjustment_plus']
-        sorties_types = ['sale_out', 'transfer_out', 'expired_out',
-                         'damaged_out', 'return_out', 'adjustment_minus']
-
-        total_entrees = sum(by_type.get(t, 0) for t in entrees_types)
-        total_sorties = sum(by_type.get(t, 0) for t in sorties_types)
-        quantities = queryset.aggregate(
-            total_entrees_qty=Sum('quantity',
-                                  filter=Q(movement_type__in=entrees_types)),
-            total_sorties_qty=Sum('quantity',
-                                  filter=Q(movement_type__in=sorties_types)),
-        )
-        return Response({
-            'total': total,
-            'by_type': by_type,
-            'entrees': total_entrees,
-            'sorties': total_sorties,
-            'entrees_quantity': quantities['total_entrees_qty'] or 0,
-            'sorties_quantity': quantities['total_sorties_qty'] or 0,
-            'ajustements': (by_type.get('adjustment_plus', 0) +
-                            by_type.get('adjustment_minus', 0)),
-        })
-
-    @action(detail=False, methods=['get'], url_path='export')
-    def export_csv(self, request):
-        import csv
-        from django.http import HttpResponse
-
-        queryset = self.get_queryset()[:10000]
-        response = HttpResponse(content_type='text/csv; charset=utf-8')
-        response['Content-Disposition'] = (
-            f'attachment; filename="mouvements_{date.today().isoformat()}.csv"')
-        response.write('\ufeff')
-
-        writer = csv.writer(response, delimiter=';')
-        writer.writerow([
-            'Date', 'Produit', 'Code produit', 'SKU Variante', 'N° Lot',
-            'Type', 'Quantité', 'Entrepôt source', 'Entrepôt destination',
-            'Référence', 'Raison', 'Créé par'])
-
-        for m in queryset:
-            writer.writerow([
-                m.created_at.strftime(
-                    '%Y-%m-%d %H:%M') if m.created_at else '',
-                m.product.name if m.product else '',
-                m.product.code if m.product else '',
-                m.variant.sku if m.variant else '',
-                m.lot.lot_number if m.lot else '',
-                m.get_movement_type_display() if hasattr(
-                    m, 'get_movement_type_display') else m.movement_type,
-                m.quantity or 0,
-                m.from_warehouse.name if m.from_warehouse else '',
-                m.to_warehouse.name if m.to_warehouse else '',
-                m.reference_number or '',
-                m.reason or '',
-                m.created_by.get_full_name() if m.created_by else '',
-            ])
-        return response
+    @action(detail=False, methods=['post'],
+            permission_classes=[permissions.IsAuthenticated, IsGestionnaire])
+    def create_movement(self, request):
+        """POST /movements/create_movement/"""
+        serializer = StockMovementCreateSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        data = serializer.validated_data
+        try:
+            with transaction.atomic():
+                lot = data.get('lot')
+                if lot and data['movement_type'] in (
+                        'sale_out', 'transfer_out', 'adjustment_minus',
+                        'expired_out', 'damaged_out'):
+                    if not lot.consume(data['quantity']):
+                        return Response(
+                            {"error": "Stock insuffisant sur le lot."},
+                            status=status.HTTP_400_BAD_REQUEST)
+                movement = serializer.save(created_by=request.user)
+        except IntegrityError as e:
+            return _integrity_error_response(e)
+        return Response(
+            StockMovementSerializer(movement).data,
+            status=status.HTTP_201_CREATED)
 
 
 # ============================================================
 # EXPIRY ALERT VIEWSET
 # ============================================================
-class ExpiryAlertViewSet(viewsets.ReadOnlyModelViewSet):
+class ExpiryAlertViewSet(viewsets.ModelViewSet):
     queryset = ExpiryAlert.objects.all()
     serializer_class = ExpiryAlertSerializer
     permission_classes = [permissions.IsAuthenticated]
-    pagination_class = MovementPagination
+    pagination_class = LargePagination
 
     def get_queryset(self):
-        queryset = (ExpiryAlert.objects
-                    .select_related('lot', 'lot__variant', 'product',
-                                    'warehouse', 'processed_by')
-                    .order_by('days_left', 'created_at'))
-        unprocessed = self.request.query_params.get('unprocessed')
-        if unprocessed == 'true':
-            queryset = queryset.filter(is_processed=False)
-        unread = self.request.query_params.get('unread')
-        if unread == 'true':
-            queryset = queryset.filter(is_read=False)
+        queryset = ExpiryAlert.objects.select_related(
+            'lot', 'lot__product', 'lot__variant',
+            'product', 'warehouse'
+        ).order_by('-created_at')
+
         severity = self.request.query_params.get('severity')
         if severity:
             queryset = queryset.filter(severity=severity)
-        product_id = self.request.query_params.get('product')
-        if product_id:
-            queryset = queryset.filter(product_id=product_id)
+        is_read = self.request.query_params.get('is_read')
+        if is_read in ('true', 'false'):
+            queryset = queryset.filter(is_read=(is_read == 'true'))
+        is_processed = self.request.query_params.get('is_processed')
+        if is_processed in ('true', 'false'):
+            queryset = queryset.filter(is_processed=(is_processed == 'true'))
+        warehouse_id = self.request.query_params.get('warehouse')
+        if warehouse_id:
+            queryset = queryset.filter(warehouse_id=warehouse_id)
         return queryset
 
     @action(detail=True, methods=['post'])
     def mark_read(self, request, pk=None):
         alert = self.get_object()
-        alert.mark_as_read()
-        return Response({"message": "Alerte marquée comme lue"})
+        alert.is_read = True
+        alert.save(update_fields=['is_read'])
+        return Response(ExpiryAlertSerializer(alert).data)
 
     @action(detail=True, methods=['post'])
-    def mark_processed(self, request, pk=None):
+    def process(self, request, pk=None):
         alert = self.get_object()
-        alert.mark_as_processed(request.user)
-        return Response({"message": "Alerte marquée comme traitée"})
-
-
-# ============================================================
-# INVENTORY LINE VIEWSET
-# ============================================================
-class InventoryLineViewSet(viewsets.ModelViewSet):
-    queryset = InventoryLine.objects.all()
-    permission_classes = [permissions.IsAuthenticated, IsGestionnaire]
-
-    def get_queryset(self):
-        queryset = (InventoryLine.objects
-                    .select_related('inventory', 'product',
-                                    'variant', 'lot', 'verified_by'))
-        inventory_id = self.request.query_params.get('inventory')
-        if inventory_id:
-            queryset = queryset.filter(inventory_id=inventory_id)
-        return queryset
-
-    def get_serializer_class(self):
-        if self.action in ['update', 'partial_update']:
-            return InventoryLineUpdateSerializer
-        return InventoryLineSerializer
-
-    def partial_update(self, request, *args, **kwargs):
-        instance = self.get_object()
-        serializer = InventoryLineUpdateSerializer(
-            instance, data=request.data, partial=True)
-        serializer.is_valid(raise_exception=True)
-        serializer.save()
-
-        inventory = instance.inventory
-        inventory.total_expected_value = inventory.lines.aggregate(
-            total=Sum('expected_value'))['total'] or 0
-        inventory.total_actual_value = inventory.lines.aggregate(
-            total=Sum('actual_value'))['total'] or 0
-        inventory.total_difference = (
-            inventory.total_actual_value - inventory.total_expected_value)
-        inventory.save(update_fields=[
-            'total_expected_value', 'total_actual_value', 'total_difference'])
-        return Response(InventoryLineSerializer(instance).data)
-
-    @action(detail=True, methods=['post'], url_path='apply-adjustment')
-    def apply_adjustment(self, request, pk=None):
-        line = self.get_object()
-        if line.is_verified:
-            return Response({"error": "Cette ligne a déjà été ajustée"},
-                            status=status.HTTP_400_BAD_REQUEST)
-        if line.actual_quantity is None:
-            return Response(
-                {"error": "Veuillez saisir la quantité réelle avant d'ajuster"},
-                status=status.HTTP_400_BAD_REQUEST)
-        try:
-            with transaction.atomic():
-                line.apply_adjustment(request.user)
-            return Response({
-                "status": "success",
-                "message": f"Ajustement appliqué pour {line.product.name}",
-                "difference": line.difference,
-            })
-        except Exception as e:
-            return Response({"error": str(e)},
-                            status=status.HTTP_500_INTERNAL_SERVER_ERROR)
+        alert.is_processed = True
+        alert.processed_at = timezone.now()
+        alert.save(update_fields=['is_processed', 'processed_at'])
+        return Response(ExpiryAlertSerializer(alert).data)
 
 
 # ============================================================
@@ -1379,250 +1280,336 @@ class InventoryViewSet(viewsets.ModelViewSet):
     pagination_class = LargePagination
 
     def get_serializer_class(self):
-        if self.action == 'create':
-            return InventoryCreateSerializer
-        elif self.action == 'list':
+        if self.action == 'list':
             return InventoryListSerializer
+        elif self.action == 'create':
+            return InventoryCreateSerializer
         return InventorySerializer
 
     def get_queryset(self):
-        queryset = (Inventory.objects
-                    .select_related('warehouse', 'created_by', 'verified_by')
-                    .annotate(lines_count_annotated=Count('lines', distinct=True))
-                    .order_by('-created_at'))
+        queryset = Inventory.objects.select_related(
+            'warehouse', 'created_by'
+        ).prefetch_related(
+            'lines__product', 'lines__variant', 'lines__lot'
+        ).order_by('-created_at')
+
         warehouse_id = self.request.query_params.get('warehouse')
         if warehouse_id:
             queryset = queryset.filter(warehouse_id=warehouse_id)
         status_filter = self.request.query_params.get('status')
         if status_filter:
             queryset = queryset.filter(status=status_filter)
+        search = self.request.query_params.get('search')
+        if search:
+            queryset = queryset.filter(
+                Q(name__icontains=search) | Q(description__icontains=search))
         return queryset
 
     def perform_create(self, serializer):
-        serializer.save(created_by=self.request.user)
+        inventory = serializer.save(created_by=self.request.user)
+
+        # Génération automatique des lignes depuis les lots en stock
+        lots = (Lot.objects
+                .filter(warehouse=inventory.warehouse,
+                        current_quantity__gt=0)
+                .select_related('product', 'variant'))
+        total_expected = Decimal('0')
+        for lot in lots:
+            expected_value = Decimal(lot.current_quantity) * lot.purchase_price
+            total_expected += expected_value
+            InventoryLine.objects.create(
+                inventory=inventory,
+                product=lot.product,
+                variant=lot.variant,
+                lot=lot,
+                expected_quantity=lot.current_quantity,
+                actual_quantity=None,
+                expected_value=expected_value,
+                actual_value=None,
+            )
+
+        inventory.total_expected_value = total_expected
+        inventory.save(update_fields=['total_expected_value'])
 
     @action(detail=True, methods=['post'])
-    def start(self, request, pk=None):
+    def validate(self, request, pk=None):
         inventory = self.get_object()
-        inventory.start()
+        if inventory.status == 'validated':
+            return Response({"error": "Inventaire déjà validé."},
+                            status=status.HTTP_400_BAD_REQUEST)
 
-        products = Product.objects.filter(
-            status='active').select_related('unit').prefetch_related('variants')
+        try:
+            with transaction.atomic():
+                total_actual = Decimal('0')
+                total_diff = Decimal('0')
 
-        stocks_qs = Stock.objects.filter(
-            warehouse=inventory.warehouse).select_related('variant')
-        stocks_map = {(s.product_id, s.variant_id): s for s in stocks_qs}
+                for line in inventory.lines.select_related('lot', 'product').all():
+                    if line.actual_quantity is None:
+                        continue
+                    diff = line.actual_quantity - line.expected_quantity
+                    line.actual_value = (Decimal(line.actual_quantity)
+                                         * (line.lot.purchase_price
+                                            if line.lot
+                                            else line.product.purchase_price))
+                    line.value_difference = line.actual_value - \
+                        (line.expected_value or Decimal('0'))
+                    line.save(update_fields=[
+                              'actual_value', 'value_difference'])
 
-        lines_to_create = []
-        for product in products:
-            if product.has_variants:
-                for variant in product.variants.filter(is_active=True):
-                    stock = stocks_map.get((product.id, variant.id))
-                    expected = stock.quantity if stock else 0
-                    lines_to_create.append(InventoryLine(
-                        inventory=inventory,
-                        product=product,
-                        variant=variant,
-                        expected_quantity=expected))
-            else:
-                stock = stocks_map.get((product.id, None))
-                expected = stock.quantity if stock else 0
-                lines_to_create.append(InventoryLine(
-                    inventory=inventory,
-                    product=product,
-                    variant=None,
-                    expected_quantity=expected))
+                    total_actual += line.actual_value
+                    total_diff += line.value_difference
 
-        InventoryLine.objects.bulk_create(
-            lines_to_create, ignore_conflicts=True, batch_size=500)
+                    if diff != 0 and line.lot:
+                        # Ajuster le lot
+                        line.lot.current_quantity = line.actual_quantity
+                        line.lot.save(update_fields=['current_quantity'])
 
-        return Response({
-            "message": f"Inventaire démarré avec {len(lines_to_create)} lignes",
-            "status": inventory.status})
+                        StockMovement.objects.create(
+                            product=line.product,
+                            lot=line.lot,
+                            variant=line.variant,
+                            from_warehouse=inventory.warehouse if diff < 0 else None,
+                            to_warehouse=inventory.warehouse if diff > 0 else None,
+                            movement_type=('adjustment_plus' if diff > 0
+                                           else 'adjustment_minus'),
+                            quantity=abs(diff),
+                            reference_type='inventory',
+                            reference_id=inventory.id,
+                            reason=f"Ajustement inventaire {inventory.name}",
+                            created_by=request.user)
+                    elif diff != 0 and not line.lot:
+                        # Pas de lot → créer un mouvement sans lot
+                        stock, _ = Stock.objects.get_or_create(
+                            product=line.product,
+                            warehouse=inventory.warehouse,
+                            variant=line.variant,
+                        )
+                        stock.update_quantity()
 
-    @action(detail=True, methods=['post'])
-    def complete(self, request, pk=None):
+                inventory.total_actual_value = total_actual
+                inventory.total_difference = total_diff
+                inventory.status = 'validated'
+                inventory.end_date = date.today()
+                inventory.save(update_fields=[
+                    'total_actual_value', 'total_difference',
+                    'status', 'end_date'])
+
+        except Exception as e:
+            return Response({"error": str(e)},
+                            status=status.HTTP_400_BAD_REQUEST)
+
+        return Response(InventorySerializer(inventory).data)
+
+    @action(detail=True, methods=['post'], url_path='update-line')
+    def update_line(self, request, pk=None):
         inventory = self.get_object()
-        inventory.complete()
-        return Response({"message": "Inventaire terminé",
-                         "status": inventory.status})
+        line_id = request.data.get('line_id')
+        if not line_id:
+            return Response({"error": "line_id requis."},
+                            status=status.HTTP_400_BAD_REQUEST)
+        try:
+            line = inventory.lines.get(id=line_id)
+        except InventoryLine.DoesNotExist:
+            return Response({"error": "Ligne non trouvée."},
+                            status=status.HTTP_404_NOT_FOUND)
 
-    @action(detail=True, methods=['get'])
-    def lines(self, request, pk=None):
-        inventory = self.get_object()
-        lines = (inventory.lines
-                 .select_related('product', 'product__category',
-                                 'variant', 'lot', 'verified_by'))
-        serializer = InventoryLineSerializer(lines, many=True)
-        return Response(serializer.data)
+        serializer = InventoryLineUpdateSerializer(
+            line, data=request.data, partial=True)
+        serializer.is_valid(raise_exception=True)
+        serializer.save()
+        return Response(InventoryLineSerializer(line).data)
+
+
+class InventoryLineViewSet(viewsets.ModelViewSet):
+    queryset = InventoryLine.objects.all()
+    serializer_class = InventoryLineSerializer
+    permission_classes = [permissions.IsAuthenticated, IsGestionnaire]
+    pagination_class = LargePagination
+
+    def get_queryset(self):
+        queryset = InventoryLine.objects.select_related(
+            'inventory', 'product', 'variant', 'lot'
+        )
+        inventory_id = self.request.query_params.get('inventory')
+        if inventory_id:
+            queryset = queryset.filter(inventory_id=inventory_id)
+        return queryset
 
 
 # ============================================================
 # TRANSFER VIEWSET
 # ============================================================
-class TransferViewSet(viewsets.ViewSet):
+class TransferViewSet(viewsets.ModelViewSet):
+    queryset = Transfer.objects.all()
     permission_classes = [permissions.IsAuthenticated, IsGestionnaire]
+    pagination_class = LargePagination
 
-    def list(self, request):
-        transfers = (Transfer.objects
-                     .select_related('from_warehouse', 'to_warehouse',
-                                     'created_by', 'validated_by')
-                     .prefetch_related('items__product', 'items__variant',
-                                       'items__source_lot',
-                                       'items__destination_lot')
-                     .order_by('-created_at')[:100])
-        serializer = TransferSerializer(transfers, many=True)
-        return Response(serializer.data)
+    def get_serializer_class(self):
+        if self.action == 'create':
+            return TransferRequestSerializer
+        return TransferSerializer
 
-    def create(self, request):
+    def get_queryset(self):
+        queryset = Transfer.objects.select_related(
+            'from_warehouse', 'to_warehouse', 'created_by', 'validated_by'
+        ).prefetch_related(
+            'items__product', 'items__variant',
+            'items__source_lot', 'items__destination_lot'
+        ).order_by('-created_at')
+
+        status_filter = self.request.query_params.get('status')
+        if status_filter:
+            queryset = queryset.filter(status=status_filter)
+        warehouse_id = self.request.query_params.get('warehouse')
+        if warehouse_id:
+            queryset = queryset.filter(
+                Q(from_warehouse_id=warehouse_id) |
+                Q(to_warehouse_id=warehouse_id))
+        return queryset
+
+    def create(self, request, *args, **kwargs):
         serializer = TransferRequestSerializer(data=request.data)
-        if not serializer.is_valid():
-            return Response(serializer.errors,
-                            status=status.HTTP_400_BAD_REQUEST)
-
+        serializer.is_valid(raise_exception=True)
         data = serializer.validated_data
-        from_warehouse_id = data['from_warehouse_id']
-        to_warehouse_id = data['to_warehouse_id']
-        items = data['items']
-        reason = data.get('reason', '')
-        notes = data.get('notes', '')
-
-        try:
-            from_warehouse = Warehouse.objects.get(id=from_warehouse_id)
-            to_warehouse = Warehouse.objects.get(id=to_warehouse_id)
-        except Warehouse.DoesNotExist:
-            return Response(
-                {"error": "Entrepôt source ou destination introuvable."},
-                status=status.HTTP_404_NOT_FOUND)
-
-        movements_created = []
-        reference_number = (
-            f"TRANSF-{timezone.now().strftime('%Y%m%d%H%M%S')}")
 
         try:
             with transaction.atomic():
+                from_wh = Warehouse.objects.get(id=data['from_warehouse_id'])
+                to_wh = Warehouse.objects.get(id=data['to_warehouse_id'])
+
                 transfer = Transfer.objects.create(
-                    from_warehouse=from_warehouse,
-                    to_warehouse=to_warehouse,
-                    reference_number=reference_number,
-                    status='completed',
-                    reason=reason, notes=notes,
+                    from_warehouse=from_wh,
+                    to_warehouse=to_wh,
+                    reason=data.get('reason', ''),
+                    notes=data.get('notes', ''),
+                    status='pending',
                     created_by=request.user,
-                    validated_at=timezone.now(),
-                    validated_by=request.user)
+                )
 
-                for item in items:
-                    product_id = item['product_id']
-                    variant_id = item.get('variant_id')
-                    quantity = item['quantity']
-
-                    try:
-                        product = Product.objects.get(id=product_id)
-                    except Product.DoesNotExist:
-                        raise ValueError(
-                            f"Produit {product_id} introuvable.")
-
+                for item in data['items']:
+                    product = Product.objects.get(id=item['product_id'])
                     variant = None
-                    if variant_id:
-                        try:
-                            variant = ProductVariant.objects.get(
-                                id=variant_id, product=product)
-                        except ProductVariant.DoesNotExist:
-                            raise ValueError(
-                                f"Variante {variant_id} introuvable.")
+                    if item.get('variant_id'):
+                        variant = ProductVariant.objects.get(
+                            id=item['variant_id'], product=product)
+                    TransferItem.objects.create(
+                        transfer=transfer,
+                        product=product,
+                        variant=variant,
+                        quantity=item['quantity'],
+                    )
 
-                    qs = Stock.objects.filter(
-                        product=product, warehouse=from_warehouse)
-                    if variant:
-                        qs = qs.filter(variant=variant)
-                    else:
-                        qs = qs.filter(variant__isnull=True)
-                    try:
-                        stock_source = qs.get()
-                    except Stock.DoesNotExist:
+        except IntegrityError as e:
+            return _integrity_error_response(e)
+
+        return Response(
+            TransferSerializer(transfer).data,
+            status=status.HTTP_201_CREATED)
+
+    @action(detail=True, methods=['post'])
+    def validate(self, request, pk=None):
+        transfer = self.get_object()
+        if transfer.status == 'validated':
+            return Response({"error": "Transfert déjà validé."},
+                            status=status.HTTP_400_BAD_REQUEST)
+
+        try:
+            with transaction.atomic():
+                movements_result = []
+                for item in transfer.items.select_related('product', 'variant').all():
+                    product = item.product
+                    variant = item.variant
+                    quantity_to_transfer = item.quantity
+
+                    # Consommer FIFO depuis les lots de l'entrepôt source
+                    source_lots = (Lot.objects
+                                   .filter(product=product,
+                                           variant=variant,
+                                           warehouse=transfer.from_warehouse,
+                                           current_quantity__gt=0,
+                                           is_blocked=False)
+                                   .exclude(status='expired')
+                                   .order_by('expiry_date', 'created_at'))
+
+                    lots_used = []
+                    remaining = quantity_to_transfer
+                    for lot in source_lots:
+                        if remaining <= 0:
+                            break
+                        take = min(remaining, lot.available_quantity)
+                        if take <= 0:
+                            continue
+                        lot.consume(take)
+                        lots_used.append({
+                            'source_lot': lot.lot_number,
+                            'quantity': take,
+                        })
+                        remaining -= take
+
+                    if remaining > 0:
                         raise ValueError(
-                            f"Pas de stock source pour {product.name}.")
+                            f"Stock insuffisant pour {product.name}"
+                            + (f" ({variant.sku})" if variant else "")
+                            + f". Manquant: {remaining}")
 
-                    success, lots_used = stock_source.consume_stock(quantity)
-                    if not success:
-                        raise ValueError(
-                            f"Impossible de consommer le stock pour {product.name}.")
+                    # Créer un lot dans l'entrepôt destination
+                    if lots_used:
+                        total_price = sum(
+                            Decimal(l['quantity']) * product.purchase_price
+                            for l in lots_used)
+                        avg_price = total_price / Decimal(quantity_to_transfer)
 
-                    for lot_data in lots_used:
-                        lot = lot_data['lot']
-                        qty = lot_data['quantity']
-
-                        StockMovement.objects.create(
+                        dest_lot = Lot.objects.create(
                             product=product,
-                            lot=lot,
                             variant=variant,
-                            from_warehouse=from_warehouse,
-                            to_warehouse=to_warehouse,
-                            movement_type='transfer_out',
-                            quantity=qty,
-                            reason=reason, notes=notes,
-                            created_by=request.user,
-                            reference_number=reference_number)
-
-                        unique_suffix = uuid.uuid4().hex[:8]
-                        new_lot_number = (
-                            f"{lot.lot_number}-TRANSF-{unique_suffix}")
-
-                        new_lot = Lot.objects.create(
-                            product=product,
-                            warehouse=to_warehouse,
-                            variant=variant,
-                            lot_number=new_lot_number,
-                            batch_number=lot.batch_number,
-                            barcode=None,
-                            initial_quantity=qty,
-                            current_quantity=qty,
-                            reserved_quantity=0,
-                            unit=lot.unit,
-                            manufacturing_date=lot.manufacturing_date,
-                            expiry_date=lot.expiry_date,
-                            purchase_price=lot.purchase_price,
-                            selling_price=lot.selling_price,
+                            warehouse=transfer.to_warehouse,
+                            lot_number=f"TR-{transfer.id}-{item.id}",
+                            initial_quantity=quantity_to_transfer,
+                            current_quantity=quantity_to_transfer,
+                            unit=product.unit,
+                            purchase_price=avg_price,
+                            selling_price=(variant.effective_selling_price
+                                           if variant else product.selling_price),
                             status='good',
                             created_by=request.user,
-                            notes=f"Transfert depuis {from_warehouse.name} - {notes}")
+                        )
+                        item.source_lot_id = None
+                        item.destination_lot = dest_lot
+                        item.save(update_fields=['destination_lot'])
 
-                        StockMovement.objects.create(
-                            product=product,
-                            lot=new_lot,
-                            variant=variant,
-                            from_warehouse=from_warehouse,
-                            to_warehouse=to_warehouse,
-                            movement_type='transfer_in',
-                            quantity=qty,
-                            reason=reason, notes=notes,
-                            created_by=request.user,
-                            reference_number=reference_number)
-
-                        TransferItem.objects.create(
-                            transfer=transfer,
-                            product=product,
-                            variant=variant,
-                            quantity=qty,
-                            source_lot=lot,
-                            destination_lot=new_lot)
-
-                    stock_source.update_quantity()
                     stock_dest, _ = Stock.objects.get_or_create(
-                        product=product, warehouse=to_warehouse,
+                        product=product,
+                        warehouse=transfer.to_warehouse,
                         variant=variant)
                     stock_dest.update_quantity()
 
-                    movements_created.append({
-                        "product": product.name,
-                        "variant": variant.sku if variant else None,
-                        "quantity": quantity,
-                        "from_warehouse": from_warehouse.name,
-                        "to_warehouse": to_warehouse.name,
-                        "lots_used": [
-                            {"lot": l['lot'].lot_number, "qty": l['quantity']}
-                            for l in lots_used]
+                    StockMovement.objects.create(
+                        product=product,
+                        variant=variant,
+                        from_warehouse=transfer.from_warehouse,
+                        to_warehouse=transfer.to_warehouse,
+                        movement_type='transfer_out',
+                        quantity=quantity_to_transfer,
+                        reference_type='transfer',
+                        reference_id=transfer.id,
+                        reference_number=transfer.reference_number,
+                        reason=f"Transfert {transfer.reference_number}",
+                        created_by=request.user)
+
+                    movements_result.append({
+                        'product': f"{product.code} - {product.name}",
+                        'quantity': quantity_to_transfer,
+                        'from_warehouse': transfer.from_warehouse.name,
+                        'to_warehouse': transfer.to_warehouse.name,
+                        'lots_used': lots_used,
                     })
+
+                transfer.status = 'validated'
+                transfer.validated_at = timezone.now()
+                transfer.validated_by = request.user
+                transfer.save(update_fields=[
+                    'status', 'validated_at', 'validated_by'])
+
         except ValueError as e:
             return Response({"error": str(e)},
                             status=status.HTTP_400_BAD_REQUEST)
@@ -1630,11 +1617,9 @@ class TransferViewSet(viewsets.ViewSet):
             return _integrity_error_response(e)
 
         return Response({
-            "message": "Transfert effectué avec succès",
-            "transfer_id": transfer.id,
-            "reference_number": reference_number,
-            "movements": movements_created
-        }, status=status.HTTP_201_CREATED)
+            'message': f"Transfert {transfer.reference_number} validé.",
+            'movements': movements_result,
+        }, status=status.HTTP_200_OK)
 
 
 # ============================================================
@@ -1643,107 +1628,54 @@ class TransferViewSet(viewsets.ViewSet):
 class DashboardStatsViewSet(viewsets.ViewSet):
     permission_classes = [permissions.IsAuthenticated]
 
-    @action(detail=False, methods=['get'])
-    def summary(self, request):
+    def list(self, request):
+        """GET /dashboard-stats/"""
         total_products = Product.objects.filter(status='active').count()
-        products_with_stock = (Product.objects
-                               .filter(status='active', min_stock__gt=0)
-                               .annotate(current_stock_annotated=Sum('stocks__quantity')))
-        low_stock_products = 0
-        out_of_stock_products = 0
-        for product in products_with_stock:
-            stock = product.current_stock_annotated or 0
-            if stock <= 0:
-                out_of_stock_products += 1
-            elif stock <= product.min_stock:
-                low_stock_products += 1
+        total_warehouses = Warehouse.objects.filter(is_active=True).count()
 
-        expiring_lots = Lot.objects.filter(
+        # Valeur totale du stock (via Subquery pour éviter cross product)
+        stock_total_sq = (
+            Stock.objects
+            .values('product')
+            .annotate(total=Sum('quantity'))
+            .values('total')
+        )
+        total_stock_value = Stock.objects.aggregate(
+            total_value=Sum(F('quantity') * F('product__purchase_price'))
+        )['total_value'] or Decimal('0')
+
+        low_stock_count = (Product.objects
+                           .filter(min_stock__gt=0)
+                           .annotate(
+                               current_stock_annotated=Coalesce(
+                                   Subquery(_stock_total_subquery()), 0)
+                           )
+                           .filter(current_stock_annotated__lte=F('min_stock'))
+                           .count())
+
+        out_of_stock_count = (Product.objects
+                              .annotate(
+                                  current_stock_annotated=Coalesce(
+                                      Subquery(_stock_total_subquery()), 0)
+                              )
+                              .filter(current_stock_annotated=0)
+                              .count())
+
+        expiring_lots_count = Lot.objects.filter(
             expiry_date__lte=date.today() + timedelta(days=30),
             expiry_date__gte=date.today(),
             current_quantity__gt=0).count()
-        expired_lots = Lot.objects.filter(
+
+        expired_lots_count = Lot.objects.filter(
             expiry_date__lt=date.today(),
             current_quantity__gt=0).count()
-        total_warehouses = Warehouse.objects.filter(is_active=True).count()
-        unprocessed_alerts = ExpiryAlert.objects.filter(
-            is_processed=False).count()
 
         return Response({
-            'products': {
-                'total': total_products,
-                'low_stock': low_stock_products,
-                'out_of_stock': out_of_stock_products,
-            },
-            'lots': {
-                'expiring_soon': expiring_lots,
-                'expired': expired_lots,
-            },
-            'warehouses': {'total': total_warehouses},
-            'alerts': {'unprocessed': unprocessed_alerts},
-        })
-
-    @action(detail=False, methods=['get'])
-    def expiring_products(self, request):
-        result = []
-        alert_date = date.today() + timedelta(days=30)
-        lots = (Lot.objects
-                .select_related('product', 'warehouse', 'variant')
-                .filter(
-                    expiry_date__lte=alert_date,
-                    expiry_date__gte=date.today(),
-                    current_quantity__gt=0)
-                .order_by('expiry_date'))
-        for lot in lots:
-            days_left = (lot.expiry_date - date.today()).days
-            severity = 'danger' if days_left <= 7 else (
-                'warning' if days_left <= 15 else 'info')
-            result.append({
-                'lot_id': lot.id,
-                'lot_number': lot.lot_number,
-                'product_id': lot.product.id,
-                'product_name': lot.product.name,
-                'product_code': lot.product.code,
-                'variant_sku': lot.variant.sku if lot.variant else None,
-                'warehouse_name': lot.warehouse.name if lot.warehouse else 'N/A',
-                'current_quantity': lot.current_quantity,
-                'expiry_date': lot.expiry_date,
-                'days_left': days_left,
-                'severity': severity,
-            })
-        return Response(result)
-
-    @action(detail=False, methods=['get'])
-    def low_stock(self, request):
-        result = []
-        stocks = (Stock.objects
-                  .filter(quantity__lte=F('product__min_stock'))
-                  .select_related('product', 'warehouse', 'variant'))
-        for stock in stocks:
-            result.append({
-                'product_id': stock.product.id,
-                'product_name': stock.product.name,
-                'product_code': stock.product.code,
-                'variant_sku': stock.variant.sku if stock.variant else None,
-                'current_stock': stock.quantity,
-                'min_stock': stock.min_stock,
-                'warehouse_id': stock.warehouse.id,
-                'warehouse_name': stock.warehouse.name,
-                'difference': stock.quantity - stock.min_stock,
-            })
-        return Response(result)
-
-    @action(detail=False, methods=['get'])
-    def stock_value(self, request):
-        total_value = Decimal('0')
-        lots = (Lot.objects
-                .filter(current_quantity__gt=0)
-                .exclude(status='expired')
-                .values('current_quantity', 'purchase_price'))
-        for lot in lots:
-            total_value += (Decimal(str(lot['current_quantity'])) *
-                            Decimal(str(lot['purchase_price'])))
-        return Response({
-            'total_stock_value': float(total_value),
-            'currency': 'XOF',
+            'total_products': total_products,
+            'total_warehouses': total_warehouses,
+            'total_stock_value': float(total_stock_value),
+            'low_stock_count': low_stock_count,
+            'out_of_stock_count': out_of_stock_count,
+            'expiring_lots_count': expiring_lots_count,
+            'expired_lots_count': expired_lots_count,
         })
